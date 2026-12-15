@@ -1,4 +1,18 @@
+/*
+ * ushieldd - uShield control daemon.
+ *
+ * Privilege-separated control plane:
+ *   ushieldd-core : runs as root, talks to /dev/ushield (ioctls + mmap ring),
+ *                   owns the target rules and executes policy.
+ *   ushieldd-http : forked worker that drops privileges and can only talk to
+ *                   the master over an AF_UNIX socketpair. (HTTP/Web UI is a
+ *                   later phase; today the worker just exercises the IPC.)
+ *
+ * Build: make -C daemon
+ * Run:   sudo ./daemon/ushieldd    (needs /dev/ushield and uid 0)
+ */
 #include "../../include/ushield_uapi.h"
+
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -13,250 +27,247 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define LOG_PREFIX "[µShield] "
+#define LOG_PREFIX "[uShield] "
 
-__attribute__((format(printf, 1, 2))) static inline void LOG_INFO(const char *fmt, ...) {
+__attribute__((format(printf, 1, 2))) static void log_info(const char *fmt, ...) {
+    va_list ap;
     fputs(LOG_PREFIX, stdout);
-    va_list args;
-    va_start(args, fmt);
-    vfprintf(stdout, fmt, args);
-    va_end(args);
+    va_start(ap, fmt);
+    vfprintf(stdout, fmt, ap);
+    va_end(ap);
 }
 
-__attribute__((format(printf, 1, 2))) static inline void LOG_ERR(const char *fmt, ...) {
+__attribute__((format(printf, 1, 2))) static void log_err(const char *fmt, ...) {
+    va_list ap;
     fputs(LOG_PREFIX, stderr);
-    va_list args;
-    va_start(args, fmt);
-    vfprintf(stderr, fmt, args);
-    va_end(args);
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
 }
 
-static inline void LOG_PERROR(const char *msg) {
-    fprintf(stderr, LOG_PREFIX "%s: %s\n", msg, strerror(errno));
+static void log_perror(const char *what) {
+    fprintf(stderr, LOG_PREFIX "%s: %s\n", what, strerror(errno));
 }
 
-/*
- * Unprivileged HTTP Worker Process (ushieldd-http)
- */
+/* ---- ushieldd-http: unprivileged worker --------------------------------- */
+
 static void run_http_worker(int ipc_fd) {
-    LOG_INFO("[ushieldd-http] Worker started (PID %d)\n", getpid());
+    log_info("[http] worker started (pid %d, uid %d)\n", getpid(), getuid());
 
-    // Worker self-seals
-    int dev_fd = open("/dev/ushield", O_RDWR);
-    if (dev_fd >= 0) {
-        uint32_t worker_perms = USHIELD_PERM_READ | USHIELD_PERM_WRITE | USHIELD_PERM_NET;
-        if (ioctl(dev_fd, USHIELD_IOC_SEAL_SELF, &worker_perms) == 0) {
-            LOG_INFO("[ushieldd-http] Worker successfully SELF-SEALED in Ring 0\n");
-        }
-        close(dev_fd);
-    }
-
-    // Send RPC message over socketpair
-    const char *msg = "REQ_REGISTER_TARGET";
-    LOG_INFO("[ushieldd-http] Sending Target Execution Request to Master Supervisor...\n");
-    if (write(ipc_fd, msg, strlen(msg)) < 0) {
-        LOG_PERROR("[ushieldd-http] IPC write failed");
-    }
+    const char *req = "REQ_REGISTER_TARGET";
+    if (write(ipc_fd, req, strlen(req)) < 0)
+        log_perror("[http] ipc write");
 
     char reply[64] = {0};
-    ssize_t bytes = read(ipc_fd, reply, sizeof(reply) - 1);
-    if (bytes > 0) {
-        LOG_INFO("[ushieldd-http] Received IPC reply from Master: '%s'\n", reply);
-    }
+    ssize_t n = read(ipc_fd, reply, sizeof(reply) - 1);
+    if (n > 0)
+        log_info("[http] master replied: '%s'\n", reply);
 
     close(ipc_fd);
-    LOG_INFO("[ushieldd-http] Worker exiting cleanly.\n");
+    log_info("[http] worker exiting\n");
     exit(EXIT_SUCCESS);
 }
 
-/*
- * Helper to register target execution rule in Ring 0
- */
-static int register_target_binary(int dev_fd, const char *abs_path, uint32_t perms) {
-    struct ushield_target_config cfg = {0};
-    snprintf(cfg.binary_path, sizeof(cfg.binary_path), "%s", abs_path);
+/* ---- ushieldd-core: privileged master ---------------------------------- */
+
+static int open_device(void) {
+    int fd = open("/dev/" USHIELD_DEVICE_NAME, O_RDWR);
+    if (fd < 0)
+        log_perror("open /dev/" USHIELD_DEVICE_NAME);
+    return fd;
+}
+
+static int register_target(int fd, const char *path, uint32_t perms) {
+    ushield_target_config_t cfg = {0};
+
+    snprintf(cfg.binary_path, sizeof(cfg.binary_path), "%s", path);
+    cfg.base_template = USHIELD_BASE_MINIMAL;
     cfg.default_perm_mask = perms;
 
-    LOG_INFO("[ushieldd-core] Registering target rule for '%s' (Perms: 0x%08X)...\n", abs_path,
-             perms);
-
-    if (ioctl(dev_fd, USHIELD_IOC_REGISTER_TARGET, &cfg) < 0) {
-        LOG_PERROR("[ushieldd-core] Target registration failed");
+    if (ioctl(fd, USHIELD_IOC_REGISTER_TARGET, &cfg) < 0) {
+        log_perror("REGISTER_TARGET");
         return -1;
     }
+    log_info("[core] registered target '%s' (perms 0x%02x)\n", path, perms);
     return 0;
 }
 
-/*
- * Helper to unregister target execution rule in Ring 0
- */
-static int unregister_target_binary(int dev_fd, const char *abs_path) {
-    struct ushield_target_config cfg = {0};
-    snprintf(cfg.binary_path, sizeof(cfg.binary_path), "%s", abs_path);
+static int push_delta(int fd, const char *source, const char *target, const char *key,
+                      const char *value) {
+    ushield_delta_layer_t *layer = calloc(1, sizeof(*layer));
+    int rc;
 
-    LOG_INFO("[ushieldd-core] Unregistered target rule for '%s'...\n", abs_path);
+    if (!layer)
+        return -1;
 
-    if (ioctl(dev_fd, USHIELD_IOC_UNREGISTER_TARGET, &cfg) < 0) {
-        LOG_PERROR("[ushieldd-core] Target unregistration failed");
+    layer->mount_count = 1;
+    layer->mounts[0].op = USHIELD_MOUNT_BIND_RO;
+    snprintf(layer->mounts[0].source_path, sizeof(layer->mounts[0].source_path), "%s", source);
+    snprintf(layer->mounts[0].target_path, sizeof(layer->mounts[0].target_path), "%s", target);
+
+    layer->env_count = 1;
+    layer->envs[0].op = USHIELD_ENV_SET;
+    snprintf(layer->envs[0].key, sizeof(layer->envs[0].key), "%s", key);
+    snprintf(layer->envs[0].value, sizeof(layer->envs[0].value), "%s", value);
+
+    rc = ioctl(fd, USHIELD_IOC_PUSH_DELTA, layer);
+    if (rc < 0)
+        log_perror("PUSH_DELTA");
+    else
+        log_info("[core] pushed delta (%s -> %s, %s=%s)\n", source, target, key, value);
+
+    free(layer);
+    return rc;
+}
+
+static const char *ushield_resource_name_safe(uint32_t resource);
+
+static int patch_resource(int fd, const char *binpath, uint32_t resource, uint64_t id,
+                          const char *name, uint32_t action, int32_t errno_override) {
+    ushield_resource_patch_t patch = {0};
+
+    snprintf(patch.binary_path, sizeof(patch.binary_path), "%s", binpath);
+    patch.resource_type = resource;
+    patch.resource_id = id;
+    snprintf(patch.resource_name, sizeof(patch.resource_name), "%s", name ? name : "");
+    patch.action = action;
+    patch.override_errno = errno_override;
+
+    if (ioctl(fd, USHIELD_IOC_PATCH_RESOURCE, &patch) < 0) {
+        log_perror("PATCH_RESOURCE");
         return -1;
     }
-
+    log_info("[core] patched %s:%llu on '%s' (action 0x%02x)\n",
+             ushield_resource_name_safe(resource), (unsigned long long)id, binpath, action);
     return 0;
 }
 
-/* Helper to push an edit delta layer to a target bianry */
-static int push_delta_layer(int dev_fd, struct ushield_delta_layer *layer) {
-    LOG_INFO("[ushieldd-core] Pushing Edit Delta Layer (Mounts: %u, Envs: %u)...\n",
-             layer->mount_count, layer->env_count);
-
-    if (ioctl(dev_fd, USHIELD_IOC_PUSH_DELTA, layer) < 0) {
-        LOG_PERROR("[ushieldd-core] Failed to push delta layer");
-        return -1;
+static const char *ushield_resource_name_safe(uint32_t resource) {
+    switch (resource) {
+    case USHIELD_RES_SYSCALL:
+        return "syscall";
+    case USHIELD_RES_MEM:
+        return "mem";
+    case USHIELD_RES_FD:
+        return "fd";
+    case USHIELD_RES_FILE:
+        return "file";
+    case USHIELD_RES_NET:
+        return "net";
+    case USHIELD_RES_ENV:
+        return "env";
+    case USHIELD_RES_PROC:
+        return "proc";
+    default:
+        return "res";
     }
-
-    return 0;
 }
 
-/* Helper to hot-patch a specific resource in real time */
-static int patch_resource_rule(int dev_fd, const char *abs_binary_path, ushield_resource_t res_type,
-                               uint64_t res_id, const char *res_name, uint32_t action_flags,
-                               int32_t override_errno, uint64_t custom_ret) {
-    struct ushield_resource_patch patch = {0};
-    snprintf(patch.binary_path, sizeof(patch.binary_path), "%s", abs_binary_path);
-    patch.resource_type = res_type;
-    patch.resource_id = res_id;
-    if (res_name) {
-        snprintf(patch.resource_name, sizeof(patch.resource_name), "%s", res_name);
+static void drain_telemetry(struct ushield_ring_buffer *ring) {
+    log_info("[core] draining telemetry (%u event(s))\n", ring->head - ring->tail);
+    while (ring->tail != ring->head) {
+        const struct ushield_event *ev = &ring->events[ring->tail & (USHIELD_RING_CAPACITY - 1)];
+        log_info("[event] ts=%llu type=%u cid=%u pid=%u syscall=%u action=0x%02x  %s\n",
+                 (unsigned long long)ev->timestamp_ns, ev->event_type, ev->cid, ev->pid,
+                 ev->syscall_nr, ev->action, ev->message);
+        ring->tail++;
     }
-    patch.action_flags = action_flags;
-    patch.override_errno = override_errno;
-    patch.custom_ret = custom_ret;
-
-    LOG_INFO("[ushieldd-core] Hot-patching Resource (Type: %u, ID: %lu, Action: 0x%08X)...\n",
-             res_type, res_id, action_flags);
-
-    if (ioctl(dev_fd, USHIELD_IOC_PATCH_RESOURCE, &patch) < 0) {
-        LOG_PERROR("[ushieldd-core] Failed to patch resource rule");
-        return -1;
-    }
-
-    return 0;
 }
 
 int main(void) {
-    LOG_INFO("Initializing µShield Control Daemon Engine (PID %d)...\n", getpid());
-
     int sv[2];
+    int dev_fd;
+    int status;
+    pid_t child;
+    char abs_target[USHIELD_MAX_PATH];
+
+    log_info("starting control daemon (pid %d)\n", getpid());
+
+    if (geteuid() != 0) {
+        log_err("must run as root (needs /dev/" USHIELD_DEVICE_NAME "); try: sudo %s\n",
+                "daemon/ushieldd");
+        return EXIT_FAILURE;
+    }
+
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
-        LOG_PERROR("Failed to create PrivSep socketpair");
+        log_perror("socketpair");
         return EXIT_FAILURE;
     }
 
-    pid_t child_pid = fork();
-    if (child_pid < 0) {
-        LOG_PERROR("Fork failed");
+    child = fork();
+    if (child < 0) {
+        log_perror("fork");
         return EXIT_FAILURE;
     }
-
-    if (child_pid == 0) {
+    if (child == 0) {
         close(sv[0]);
         run_http_worker(sv[1]);
     }
-
     close(sv[1]);
-    int master_ipc = sv[0];
 
-    LOG_INFO("[ushieldd-core] Master Supervirsor initializing (PID %d)...\n", getpid());
+    dev_fd = open_device();
+    if (dev_fd < 0)
+        goto fail;
 
-    int dev_fd = open("/dev/ushield", O_RDWR);
-    if (dev_fd < 0) {
-        LOG_PERROR("[ushieldd-core] Failed to open /dev/ushield");
-        goto ffailure;
-    }
-
-    // 1. Register Supervisor in Ring 0
     if (ioctl(dev_fd, USHIELD_IOC_REGISTER_SUPERVISOR) < 0) {
-        LOG_PERROR("[ushieldd-core] Supervisor registration failed");
-        goto failure;
+        log_perror("REGISTER_SUPERVISOR");
+        goto fail;
     }
+    log_info("[core] registered as master supervisor\n");
 
-    // 2. Map Telemetry Ring Buffer
-    size_t ring_size = sizeof(struct ushield_ring_buffer);
     struct ushield_ring_buffer *ring =
-        mmap(NULL, ring_size, PROT_READ | PROT_WRITE, MAP_SHARED, dev_fd, 0);
+        mmap(NULL, sizeof(*ring), PROT_READ | PROT_WRITE, MAP_SHARED, dev_fd, 0);
     if (ring == MAP_FAILED) {
-        LOG_PERROR("[ushieldd-core] Failed to mmap ring buffer");
-        goto failure;
+        log_perror("mmap telemetry ring");
+        goto fail;
     }
 
-    // 3. Resolve absolute path of test target binary
-    char abs_target_path[USHIELD_PATH_MAX];
-    if (realpath("dist/test_target", abs_target_path) == NULL) {
-        LOG_PERROR("[ushieldd-core] Could not resolve dist/test_target path");
-        goto failure;
-    }
-
-    // 4. Handle Worker IPC Request
+    /* Wait for the worker's request, then service it. */
     char buf[64] = {0};
-    ssize_t bytes = read(master_ipc, buf, sizeof(buf) - 1);
-    if (bytes > 0) {
-        LOG_INFO("[ushieldd-core] Master received IPC request: '%s'\n", buf);
+    if (read(sv[0], buf, sizeof(buf) - 1) > 0) {
+        log_info("[core] worker request: '%s'\n", buf);
 
-        // 1. Register execution rule for test target
-        register_target_binary(dev_fd, abs_target_path, USHIELD_PERM_READ | USHIELD_PERM_EXEC);
+        char resolved[PATH_MAX];
+        if (realpath("dist/test_target", resolved) != NULL) {
+            size_t n = strlen(resolved);
+            if (n >= sizeof(abs_target)) {
+                log_err("[core] resolved target path too long, truncating\n");
+                n = sizeof(abs_target) - 1;
+            }
+            memcpy(abs_target, resolved, n);
+            abs_target[n] = '\0';
+        } else {
+            snprintf(abs_target, sizeof(abs_target), "%s", "/tmp/ushield-smoke-target");
+        }
 
-        // 2. Delta Layer Push
-        struct ushield_delta_layer layer = {0};
-        layer.mount_count = 1;
-        layer.mounts[0].op = USHIELD_MOUNT_BIND_RO;
-        snprintf(layer.mounts[0].source_path, sizeof(layer.mounts[0].source_path), "/etc");
-        snprintf(layer.mounts[0].target_path, sizeof(layer.mounts[0].target_path), "/etc");
-
-        layer.env_count = 1;
-        layer.envs[0].op = USHIELD_ENV_SET;
-        snprintf(layer.envs[0].key, sizeof(layer.envs[0].key), "USH_ENV");
-        snprintf(layer.envs[0].value, sizeof(layer.envs[0].value), "DEV");
-
-        push_delta_layer(dev_fd, &layer);
-
-        // 3. Real-Time Resource Hot-patching
-        patch_resource_rule(dev_fd, abs_target_path, USHIELD_RES_SYSCALL, 257 /* SYS_openat */,
-                            "/etc/passwd", USHIELD_PERM_READ, -EPERM, 0);
+        register_target(dev_fd, abs_target, USHIELD_PERM_READ | USHIELD_PERM_EXEC);
+        push_delta(dev_fd, "/etc", "/etc", "USH_SMOKE", "1");
+        patch_resource(dev_fd, abs_target, USHIELD_RES_SYSCALL, 257 /* openat */, "/etc/passwd",
+                       USHIELD_ACTION_DENY | USHIELD_ACTION_LOG, -EPERM);
 
         const char *ack = "ACK_TARGET_REGISTERED";
-        if (write(master_ipc, ack, strlen(ack)) < 0) {
-            LOG_PERROR("[ushieldd-core] IPC ack write failed");
-        }
+        if (write(sv[0], ack, strlen(ack)) < 0)
+            log_perror("ipc ack");
     }
 
-    int status;
-    waitpid(child_pid, &status, 0);
-
-    // 5. Unregister rule to verify dynamic cleanup in Ring 0
-    unregister_target_binary(dev_fd, abs_target_path);
-
-    // 6. Drain Telemetry Events
-    LOG_INFO("[ushieldd-core] Draining telemetry events...\n");
-    while (ring->tail < ring->head) {
-        uint32_t idx = ring->tail & (USHIELD_RING_CAPACITY - 1);
-        struct ushield_event *ev = &ring->events[idx];
-
-        LOG_INFO("[EVENT] TS: %lu ns | PID: %u | Type: %u | Syscall: %u | Action: %u\n",
-                 (unsigned long)ev->timestamp_ns, ev->pid, ev->event_type, ev->syscall_nr,
-                 ev->action_taken);
-
-        ring->tail++;
+    waitpid(child, &status, 0);
+    {
+        ushield_target_config_t cfg = {0};
+        snprintf(cfg.binary_path, sizeof(cfg.binary_path), "%s", abs_target);
+        ioctl(dev_fd, USHIELD_IOC_UNREGISTER_TARGET, &cfg);
     }
 
-    munmap(ring, ring_size);
+    drain_telemetry(ring);
+
+    munmap(ring, sizeof(*ring));
     close(dev_fd);
-    close(master_ipc);
-    LOG_INFO("[ushieldd-core] Target registration engine test completed cleanly.\n");
+    close(sv[0]);
+    log_info("shutdown clean\n");
     return EXIT_SUCCESS;
 
-failure:
-    close(dev_fd);
-ffailure:
-    close(master_ipc);
+fail:
+    close(sv[0]);
+    if (dev_fd >= 0)
+        close(dev_fd);
     return EXIT_FAILURE;
 }

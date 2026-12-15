@@ -1,5 +1,5 @@
 obj-m += ushield.o
-ushield-objs := src/main.o
+ushield-objs := src/main.o src/container.o src/process.o src/event.o
 
 KDIR ?= /lib/modules/$(shell uname -r)/build
 PWD := $(shell pwd)

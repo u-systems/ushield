@@ -1,25 +1,17 @@
-#define pr_fmt(fmt) "[µShield] " fmt
+#define pr_fmt(fmt) "[uShield] " fmt
 
-#include <asm-generic/errno-base.h>
 #include <linux/cdev.h>
-#include <linux/compiler.h>
 #include <linux/cred.h>
 #include <linux/device.h>
 #include <linux/fs.h>
-#include <linux/gfp_types.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/kernel.h>
-#include <linux/ktime.h>
 #include <linux/mm.h>
 #include <linux/module.h>
-#include <linux/pid.h>
-#include <linux/rcupdate.h>
-#include <linux/sched/signal.h>
+#include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
-#include <linux/string.h>
-#include <linux/timekeeping.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
 
@@ -30,94 +22,258 @@
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("tralsesec");
-MODULE_DESCRIPTION("µShield Ring 0 Sandbox & Telemetry Module");
-MODULE_VERSION("0.1");
+MODULE_DESCRIPTION("uShield Ring 0 sandbox & telemetry module");
+MODULE_VERSION("0.1.0");
 
-#define DEVICE_NAME "ushield"
-#define CLASS_NAME "ushield_class"
-
-/* Global Shared Symbol Definitions */
+/* Shared symbols, defined once here and referenced by the other TUs. */
 struct ushield_registry registry;
-struct ushield_ring_buffer *ring_buf = NULL;
+struct ushield_ring_buffer *ring_buf;
 
-static dev_t dev_num;
+static dev_t ushield_dev;
 static struct cdev ushield_cdev;
 static struct class *ushield_class;
 static struct device *ushield_device;
+static unsigned int ring_order;
+
+/* ------------------------------------------------------------------------- */
+/* Target rule table                                                         */
+/* ------------------------------------------------------------------------- */
+
+/* Caller must hold registry.lock. Returns index or -ENOENT. */
+static int target_rule_find_locked(const char *binary_path) {
+    for (uint32_t i = 0; i < registry.rule_count; i++) {
+        if (registry.target_rules[i] &&
+            strncmp(registry.target_rules[i]->binary_path, binary_path, USHIELD_MAX_PATH) == 0)
+            return (int)i;
+    }
+    return -ENOENT;
+}
+
+static int target_rule_register(const ushield_target_config_t *cfg) {
+    unsigned long flags;
+    struct ushield_target_rule *rule;
+    int idx;
+    int status = 0;
+
+    spin_lock_irqsave(&registry.lock, flags);
+
+    idx = target_rule_find_locked(cfg->binary_path);
+    if (idx >= 0) {
+        rule = registry.target_rules[idx];
+        rule->base_template = cfg->base_template;
+        rule->default_perm_mask = cfg->default_perm_mask & USHIELD_PERM_ALL;
+    } else if (registry.rule_count < USHIELD_MAX_TARGET_RULES) {
+        rule = kzalloc(sizeof(*rule), GFP_KERNEL);
+        if (!rule) {
+            status = -ENOMEM;
+            goto out;
+        }
+        strscpy(rule->binary_path, cfg->binary_path, sizeof(rule->binary_path));
+        rule->base_template = cfg->base_template;
+        rule->default_perm_mask = cfg->default_perm_mask & USHIELD_PERM_ALL;
+        rule->creator_pid = cp;
+        rule->active = 1;
+        registry.target_rules[registry.rule_count++] = rule;
+    } else {
+        status = -ENOMEM;
+    }
+
+out:
+    spin_unlock_irqrestore(&registry.lock, flags);
+
+    if (status == 0)
+        ushield_produce_event_master(USEP_(SEAL), "target '%s' registered (perms 0x%02x)\n",
+                                     cfg->binary_path, cfg->default_perm_mask);
+    return status;
+}
+
+static int target_rule_unregister(const ushield_target_config_t *cfg) {
+    unsigned long flags;
+    int idx;
+    int status = -ENOENT;
+
+    spin_lock_irqsave(&registry.lock, flags);
+
+    idx = target_rule_find_locked(cfg->binary_path);
+    if (idx >= 0) {
+        struct ushield_target_rule *rule = registry.target_rules[idx];
+        for (uint32_t i = 0; i < rule->layer_count; i++)
+            kfree(rule->layers[i]);
+        for (uint32_t i = 0; i < rule->patch_count; i++)
+            kfree(rule->patches[i]);
+        kfree(rule);
+
+        uint32_t last = registry.rule_count - 1;
+        if ((uint32_t)idx != last)
+            registry.target_rules[idx] = registry.target_rules[last];
+        registry.target_rules[last] = NULL;
+        registry.rule_count--;
+        status = 0;
+    }
+
+    spin_unlock_irqrestore(&registry.lock, flags);
+
+    if (status == 0)
+        ushield_produce_event_master(USEP_(STOP), "target '%s' unregistered\n", cfg->binary_path);
+    return status;
+}
+
+/* Attach a delta layer to the most recently registered active target. The ABI
+ * has no path on the layer yet, so this is a placeholder until DELTA grows a
+ * target selector. */
+static int target_rule_push_delta(const ushield_delta_layer_t *layer) {
+    unsigned long flags;
+    int status = -ENOENT;
+
+    spin_lock_irqsave(&registry.lock, flags);
+
+    if (registry.rule_count > 0) {
+        struct ushield_target_rule *rule = registry.target_rules[registry.rule_count - 1];
+        if (rule->layer_count < USHIELD_MAX_DELTA_LAYERS) {
+            ushield_delta_layer_t *copy = kmemdup(layer, sizeof(*layer), GFP_KERNEL);
+            if (!copy) {
+                status = -ENOMEM;
+            } else {
+                uint32_t slot = rule->layer_count;
+                copy->layer_id = slot;
+                rule->layers[slot] = copy;
+                rule->layer_count++;
+                status = 0;
+                ushield_produce_event_master(USEP_(CONFIGURE),
+                                             "delta %u attached to '%s' (%u mounts, %u envs)\n",
+                                             slot, rule->binary_path, layer->mount_count,
+                                             layer->env_count);
+            }
+        } else {
+            status = -ENOMEM;
+        }
+    }
+
+    spin_unlock_irqrestore(&registry.lock, flags);
+    return status;
+}
+
+static int target_rule_patch(const ushield_resource_patch_t *patch) {
+    unsigned long flags;
+    int idx;
+    int status = -ENOENT;
+
+    spin_lock_irqsave(&registry.lock, flags);
+
+    idx = target_rule_find_locked(patch->binary_path);
+    if (idx >= 0) {
+        struct ushield_target_rule *rule = registry.target_rules[idx];
+        bool updated = false;
+
+        for (uint32_t i = 0; i < rule->patch_count; i++) {
+            if (rule->patches[i]->resource_type == patch->resource_type &&
+                rule->patches[i]->resource_id == patch->resource_id) {
+                memcpy(rule->patches[i], patch, sizeof(*patch));
+                updated = true;
+                status = 0;
+                break;
+            }
+        }
+        if (!updated) {
+            if (rule->patch_count < USHIELD_MAX_RESOURCE_PATCHES) {
+                ushield_resource_patch_t *copy = kmemdup(patch, sizeof(*patch), GFP_KERNEL);
+                if (!copy) {
+                    status = -ENOMEM;
+                } else {
+                    rule->patches[rule->patch_count++] = copy;
+                    status = 0;
+                }
+            } else {
+                status = -ENOMEM;
+            }
+        }
+    }
+
+    spin_unlock_irqrestore(&registry.lock, flags);
+
+    if (status == 0)
+        ushield_produce_event_master(USEP_(CONFIGURE),
+                                     "patched %s:%llu on '%s' (action 0x%02x, errno %d)\n",
+                                     ushield_resource_name(patch->resource_type),
+                                     (unsigned long long)patch->resource_id, patch->binary_path,
+                                     patch->action, patch->override_errno);
+    return status;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Char device                                                               */
+/* ------------------------------------------------------------------------- */
 
 static int ushield_open(struct inode *inode, struct file *file) {
-    const struct cred *cred = current_cred();
-    ushield_produce_event_req(USHIELD_EVENT_REQ_OPEN_FD,
-                              "/dev/ushield opened by PID %d (UID: %d, EUID: %d)\n", current->pid,
-                              cred->uid.val, cred->euid.val);
+    ushield_produce_event_req(USHIELD_EVENT_REQ_OPEN_DEVICE, "device opened by pid %d (uid %u)\n",
+                              cp, current_cred()->uid.val);
     return 0;
 }
 
 static int ushield_release(struct inode *inode, struct file *file) {
-    unsigned long flags;
-    spin_lock_irqsave(&registry.lock, flags);
+    /* Stop every container without holding the registry lock around the calls
+     * (container_stop takes it itself -> would otherwise deadlock). */
+    uint32_t count;
 
-    for (size_t i = 0; i < registry.containers_count; i++)
+    spin_lock(&registry.lock);
+    count = registry.containers_count;
+    spin_unlock(&registry.lock);
+
+    for (uint32_t i = 0; i < count; i++)
         ushield_container_stop(i);
 
-    spin_unlock_irqrestore(&registry.lock, flags);
-
-    ushield_produce_event_req(USHIELD_EVENT_REQ_CLOSE_FD, "/dev/ushield closed by PID %d\n",
-                              current->pid);
+    ushield_produce_event_req(USHIELD_EVENT_REQ_CLOSE_DEVICE, "device closed by pid %d\n", cp);
     return 0;
+}
+
+static bool caller_is_supervisor(void) {
+    return current_cred()->uid.val == 0;
 }
 
 static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg) {
     switch (cmd) {
     case USHIELD_IOC_PING:
-        ushield_produce_event_req(USHIELD_EVENT_REQ_PING, "ioctl PING received from PID %d\n",
-                                  current->pid);
+        ushield_produce_event_req(USHIELD_EVENT_REQ_PING, "PING from pid %d\n", cp);
         return 0;
 
     case USHIELD_IOC_GET_VERSION: {
-        uint32_t ver = USHIELD_VERSION;
-        if (copy_to_user((uint32_t __user *)arg, &ver, sizeof(ver))) {
-            return -EFAULT;
-        }
-        ushield_produce_event_req(USHIELD_EVENT_REQ_VERSION, "ioctl GET_VERSION called by PID %d\n",
-                                  current->pid);
-        return 0;
+        uint32_t version = USHIELD_ABI_VERSION;
+        return copy_to_user((uint32_t __user *)arg, &version, sizeof(version)) ? -EFAULT : 0;
     }
 
     case USHIELD_IOC_REGISTER_SUPERVISOR: {
-        pid_t pid = current->pid;
-        _Bool active = ushield_process_is_alive(master);
+        unsigned long flags;
+        pid_t previous;
 
-        if (current_cred()->uid.val != 0) {
-            ushield_produce_event_alarm_permd(0, 0, "PID %d tried to register as supervisor\n",
-                                              pid);
+        if (!caller_is_supervisor()) {
+            ushield_produce_event_alarm_permd(0, 0, "pid %d tried to become supervisor\n", cp);
             return -EPERM;
         }
 
-        unsigned long flags;
         spin_lock_irqsave(&registry.lock, flags);
-
-        if (active && master != pid) {
-            ushield_produce_event_alarm_permd(
-                0, 0,
-                "PID %d (uid=0) tried to register as supervisor while supervisor PID %d is "
-                "still alive and unregistered\n",
-                pid, master);
+        previous = registry.master_daemon_pid;
+        if (previous && previous != cp && ushield_process_is_alive(previous)) {
             spin_unlock_irqrestore(&registry.lock, flags);
+            ushield_produce_event_alarm(0, 0, "supervisor %d still alive, refusing pid %d\n",
+                                        previous, cp);
             return -EBUSY;
         }
-
-        registry.master_daemon_pid = pid;
+        registry.master_daemon_pid = cp;
         spin_unlock_irqrestore(&registry.lock, flags);
 
-        if (!active && master)
-            ushield_produce_event_master(USHIELD_EVENT_MASTER_REGISTER,
-                                         "PID %d replaced Stale Master Supervisor %d\n", pid,
-                                         master);
-        else
-            ushield_produce_event_master(USHIELD_EVENT_MASTER_REGISTER,
-                                         "PID %d took the lead and is Master Supervisor now\n",
-                                         pid);
+        ushield_produce_event_master(USHIELD_EVENT_MASTER_REGISTER, "pid %d is supervisor\n", cp);
+        return 0;
+    }
+
+    case USHIELD_IOC_UNREGISTER_SUPERVISOR: {
+        unsigned long flags;
+
+        spin_lock_irqsave(&registry.lock, flags);
+        if (registry.master_daemon_pid == cp)
+            registry.master_daemon_pid = 0;
+        spin_unlock_irqrestore(&registry.lock, flags);
+
+        ushield_produce_event_master(USHIELD_EVENT_MASTER_UNREGISTER, "pid %d stepped down\n", cp);
         return 0;
     }
 
@@ -125,296 +281,135 @@ static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg
         uint32_t cid;
         if (copy_from_user(&cid, (uint32_t __user *)arg, sizeof(cid)))
             return -EFAULT;
-
-        if (ushield_container_security_check(cid, EXECUTE, PROC) < 0)
-            return -EPERM;
-
-        if (registry.containers[cid]->processes_count >= USHIELD_MAX_CHILDREN)
-            return -ENOMEM;
-
         return ushield_container_self_seal(cid);
     }
 
     case USHIELD_IOC_REGISTER_TARGET: {
-        struct ushield_target_config *config = kmalloc(sizeof(*config), GFP_KERNEL);
-        if (!config)
-            return -ENOMEM;
-
-        if (copy_from_user(config, (struct ushield_target_config __user *)arg, sizeof(*config))) {
-            kfree(config);
+        ushield_target_config_t cfg;
+        if (copy_from_user(&cfg, (void __user *)arg, sizeof(cfg)))
             return -EFAULT;
-        }
-
-        config->binary_path[USHIELD_MAX_PATH - 1] = '\0';
-
-        unsigned long flags;
-        int status = 0;
-
-        spin_lock_irqsave(&registry.lock, flags);
-
-        if (current->pid != registry.master_daemon_pid) {
-            spin_unlock_irqrestore(&registry.lock, flags);
-            pr_warn("PID %d denied registering target rule (Not Master Supervisor)\n",
-                    current->pid);
-            kfree(config);
-            return -EPERM;
-        }
-
-        bool exists = false;
-        for (size_t i = 0; i < registry.rule_count; i++) {
-            if (registry.target_rules[i].active &&
-                strncmp(registry.target_rules[i].binary_path, config->binary_path,
-                        USHIELD_PATH_MAX) == 0) {
-                registry.target_rules[i].default_permissions = config->default_perm_mask;
-                registry.target_rules[i].base_template = config->base_template;
-                exists = true;
-                pr_info("Updated target execution rule for binary '%s' (Perms: 0x%08X)\n",
-                        config->binary_path, config->default_perm_mask);
-                break;
-            }
-        }
-
-        if (!exists) {
-            if (registry.rule_count < MAX_TARGET_RULES) {
-                struct ushield_target_rule *rule = &registry.target_rules[registry.rule_count];
-                memset(rule, 0, sizeof(*rule));
-
-                strscpy(rule->binary_path, config->binary_path, sizeof(rule->binary_path));
-                rule->base_template = config->base_template;
-                rule->default_permissions = config->default_perm_mask;
-                rule->creator_pid = current->pid;
-                rule->active = true;
-                registry.rule_count++;
-
-                pr_info("Registered target execution rule for binary '%s' (Perms: 0x%08X)\n",
-                        config->binary_path, config->default_perm_mask);
-            } else {
-                status = -ENOMEM;
-            }
-        }
-
-        spin_unlock_irqrestore(&registry.lock, flags);
-        kfree(config);
-
-        if (status == 0) {
-            ushield_produce_event(USHIELD_EVENT_PROCESS_SEAL, 0, 0);
-        }
-
-        return status;
+        cfg.binary_path[USHIELD_MAX_PATH - 1] = '\0';
+        if (cfg.binary_path[0] == '\0')
+            return -EINVAL;
+        return target_rule_register(&cfg);
     }
 
     case USHIELD_IOC_UNREGISTER_TARGET: {
-        struct ushield_target_config *config = kmalloc(sizeof(*config), GFP_KERNEL);
-        if (!config)
-            return -ENOMEM;
-
-        if (copy_from_user(config, (struct ushield_target_config __user *)arg, sizeof(*config))) {
-            kfree(config);
+        ushield_target_config_t cfg;
+        if (copy_from_user(&cfg, (void __user *)arg, sizeof(cfg)))
             return -EFAULT;
-        }
-
-        config->binary_path[USHIELD_PATH_MAX - 1] = '\0';
-
-        unsigned long flags;
-        bool found = false;
-
-        spin_lock_irqsave(&registry.lock, flags);
-
-        if (current->pid != registry.master_daemon_pid) {
-            spin_unlock_irqrestore(&registry.lock, flags);
-            kfree(config);
-            return -EPERM;
-        }
-
-        for (size_t i = 0; i < registry.rule_count; i++) {
-            if (registry.target_rules[i].active &&
-                strncmp(registry.target_rules[i].binary_path, config->binary_path,
-                        USHIELD_PATH_MAX) == 0) {
-                registry.target_rules[i] = registry.target_rules[registry.rule_count - 1];
-                memset(&registry.target_rules[registry.rule_count - 1], 0,
-                       sizeof(struct ushield_target_rule));
-                registry.rule_count--;
-                found = true;
-                pr_info("Unregistered target execution rule for binary '%s'\n",
-                        config->binary_path);
-                break;
-            }
-        }
-
-        spin_unlock_irqrestore(&registry.lock, flags);
-        kfree(config);
-
-        return found ? 0 : -ENOENT;
+        cfg.binary_path[USHIELD_MAX_PATH - 1] = '\0';
+        return target_rule_unregister(&cfg);
     }
 
     case USHIELD_IOC_PAUSE_TARGET: {
-        uint32_t target_pid = 0;
-        if (copy_from_user(&target_pid, (uint32_t __user *)arg, sizeof(target_pid))) {
+        uint32_t pid;
+        if (copy_from_user(&pid, (uint32_t __user *)arg, sizeof(pid)))
             return -EFAULT;
-        }
-
-        if (current->pid != registry.master_daemon_pid) {
-            return -EPERM;
-        }
-
-        return ushield_pause_process((pid_t)target_pid);
+        return ushield_pause_process((pid_t)pid);
     }
 
     case USHIELD_IOC_RESUME_TARGET: {
-        uint32_t target_pid = 0;
-        if (copy_from_user(&target_pid, (uint32_t __user *)arg, sizeof(target_pid))) {
+        uint32_t pid;
+        if (copy_from_user(&pid, (uint32_t __user *)arg, sizeof(pid)))
             return -EFAULT;
-        }
-
-        if (current->pid != registry.master_daemon_pid) {
-            return -EPERM;
-        }
-
-        return ushield_resume_process((pid_t)target_pid);
+        return ushield_resume_process((pid_t)pid);
     }
 
     case USHIELD_IOC_PUSH_DELTA: {
-        struct ushield_delta_layer *layer = kmalloc(sizeof(*layer), GFP_KERNEL);
+        ushield_delta_layer_t *layer = kmalloc(sizeof(*layer), GFP_KERNEL);
+        int rc;
         if (!layer)
             return -ENOMEM;
-
-        if (copy_from_user(layer, (struct ushield_delta_layer __user *)arg, sizeof(*layer))) {
+        if (copy_from_user(layer, (void __user *)arg, sizeof(*layer))) {
             kfree(layer);
             return -EFAULT;
         }
-
-        unsigned long flags;
-        int status = -ENOENT;
-
-        spin_lock_irqsave(&registry.lock, flags);
-
-        if (current->pid != registry.master_daemon_pid) {
-            spin_unlock_irqrestore(&registry.lock, flags);
-            kfree(layer);
-            return -EPERM;
-        }
-
-        for (size_t i = 0; i < registry.rule_count; i++) {
-            if (registry.target_rules[i].active) {
-                if (registry.target_rules[i].layer_count < USHIELD_MAX_DELTA_LAYERS) {
-                    size_t idx = registry.target_rules[i].layer_count;
-                    registry.target_rules[i].layers[idx] = *layer;
-                    registry.target_rules[i].layers[idx].layer_id = (uint32_t)idx;
-                    registry.target_rules[i].layer_count++;
-
-                    pr_info(
-                        "Pushed Edit Delta Layer %zu to target binary '%s' (%u mounts, %u envs)\n",
-                        idx, registry.target_rules[i].binary_path, layer->mount_count,
-                        layer->env_count);
-                    status = 0;
-                } else {
-                    status = -ENOMEM;
-                }
-                break;
-            }
-        }
-
-        spin_unlock_irqrestore(&registry.lock, flags);
+        rc = target_rule_push_delta(layer);
         kfree(layer);
-        return status;
+        return rc;
     }
 
     case USHIELD_IOC_PATCH_RESOURCE: {
-        struct ushield_resource_patch *patch = kmalloc(sizeof(*patch), GFP_KERNEL);
-        if (!patch)
-            return -ENOMEM;
-
-        if (copy_from_user(patch, (struct ushield_resource_patch __user *)arg, sizeof(*patch))) {
-            kfree(patch);
+        ushield_resource_patch_t patch;
+        if (copy_from_user(&patch, (void __user *)arg, sizeof(patch)))
             return -EFAULT;
-        }
-
-        patch->binary_path[USHIELD_PATH_MAX - 1] = '\0';
-        patch->resource_name[USHIELD_PATH_MAX - 1] = '\0';
-
-        unsigned long flags;
-        int status = -ENOENT;
-
-        spin_lock_irqsave(&registry.lock, flags);
-
-        if (current->pid != registry.master_daemon_pid) {
-            spin_unlock_irqrestore(&registry.lock, flags);
-            kfree(patch);
-            return -EPERM;
-        }
-
-        for (size_t i = 0; i < registry.rule_count; i++) {
-            if (registry.target_rules[i].active &&
-                strncmp(registry.target_rules[i].binary_path, patch->binary_path,
-                        USHIELD_PATH_MAX) == 0) {
-
-                bool updated = false;
-                for (size_t j = 0; j < registry.target_rules[i].patch_count; j++) {
-                    if (registry.target_rules[i].patches[j].resource_type == patch->resource_type &&
-                        registry.target_rules[i].patches[j].resource_id == patch->resource_id) {
-                        registry.target_rules[i].patches[j] = *patch;
-                        updated = true;
-                        pr_info(
-                            "Hot-patched existing Resource Rule (Type: %u, ID: %llu) for '%s'\n",
-                            patch->resource_type, (unsigned long long)patch->resource_id,
-                            patch->binary_path);
-                        break;
-                    }
-                }
-
-                if (!updated) {
-                    if (registry.target_rules[i].patch_count < USHIELD_MAX_RESOURCE_PATCHES) {
-                        size_t p_idx = registry.target_rules[i].patch_count;
-                        registry.target_rules[i].patches[p_idx] = *patch;
-                        registry.target_rules[i].patch_count++;
-                        pr_info(
-                            "Added new Hot-Patched Resource Rule (Type: %u, ID: %llu) for '%s'\n",
-                            patch->resource_type, (unsigned long long)patch->resource_id,
-                            patch->binary_path);
-                        status = 0;
-                    } else {
-                        status = -ENOMEM;
-                    }
-                } else {
-                    status = 0;
-                }
-                break;
-            }
-        }
-
-        spin_unlock_irqrestore(&registry.lock, flags);
-        kfree(patch);
-        return status;
+        patch.binary_path[USHIELD_MAX_PATH - 1] = '\0';
+        patch.resource_name[USHIELD_MAX_PATH - 1] = '\0';
+        return target_rule_patch(&patch);
     }
 
+    case USHIELD_IOC_CONTAINER_CREATE: {
+        ushield_container_spec_t spec;
+        if (copy_from_user(&spec, (void __user *)arg, sizeof(spec)))
+            return -EFAULT;
+        return ushield_container_create(&spec);
+    }
+
+    case USHIELD_IOC_CONTAINER_START:
+    case USHIELD_IOC_CONTAINER_PAUSE:
+    case USHIELD_IOC_CONTAINER_STOP:
+    case USHIELD_IOC_CONTAINER_DELETE: {
+        uint32_t cid;
+        if (copy_from_user(&cid, (uint32_t __user *)arg, sizeof(cid)))
+            return -EFAULT;
+        switch (cmd) {
+        case USHIELD_IOC_CONTAINER_START:
+            return ushield_container_start(cid);
+        case USHIELD_IOC_CONTAINER_PAUSE:
+            return ushield_container_pause(cid);
+        case USHIELD_IOC_CONTAINER_STOP:
+            return ushield_container_stop(cid);
+        default:
+            return ushield_container_delete(cid);
+        }
+    }
+
+    case USHIELD_IOC_PROCESS_START:
+    case USHIELD_IOC_PROCESS_PAUSE:
+    case USHIELD_IOC_PROCESS_STOP: {
+        ushield_target_t target;
+        if (copy_from_user(&target, (void __user *)arg, sizeof(target)))
+            return -EFAULT;
+        switch (cmd) {
+        case USHIELD_IOC_PROCESS_START:
+            return ushield_process_start(target.cid, target.pid);
+        case USHIELD_IOC_PROCESS_PAUSE:
+            return ushield_process_pause(target.cid, target.pid);
+        default:
+            return ushield_process_stop(target.cid, target.pid);
+        }
+    }
+
+    case USHIELD_IOC_PROCESS_CREATE:
+    case USHIELD_IOC_PROCESS_CONFIGURE:
+        /* Not implemented yet. */
+        return -ENOSYS;
+
     default:
-        pr_warn("Unknown ioctl command 0x%x from PID %d\n", cmd, current->pid);
+        pr_warn("unknown ioctl 0x%x from pid %d\n", cmd, cp);
         return -ENOTTY;
     }
 }
 
 static int ushield_mmap(struct file *file, struct vm_area_struct *vma) {
     unsigned long size = vma->vm_end - vma->vm_start;
-    unsigned long expected_size = PAGE_ALIGN(sizeof(struct ushield_ring_buffer));
+    unsigned long pfn;
 
-    if (size > expected_size) {
-        pr_err("mmap size request (%lu bytes) exceeds allocated ring buffer (%lu bytes)\n", size,
-               expected_size);
+    if (vma->vm_pgoff != 0)
         return -EINVAL;
-    }
+    if (size == 0 || size > PAGE_ALIGN(sizeof(struct ushield_ring_buffer)))
+        return -EINVAL;
 
-    unsigned long pfn = virt_to_phys((void *)ring_buf) >> PAGE_SHIFT;
+    pfn = virt_to_phys((void *)ring_buf) >> PAGE_SHIFT;
+    vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
 
-    if (remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot)) {
-        pr_err("remap_pfn_range failed!\n");
-        return -EAGAIN;
-    }
-
-    pr_info("mmap successfully mapped %lu bytes to PID %d\n", size, current->pid);
-    return 0;
+    /* ring_buf is one contiguous, page-aligned block from __get_free_pages,
+     * so a single remap of the pfn range is all we need. */
+    return remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot);
 }
 
-static struct file_operations fops = {
+static const struct file_operations ushield_fops = {
     .owner = THIS_MODULE,
     .open = ushield_open,
     .release = ushield_release,
@@ -423,88 +418,108 @@ static struct file_operations fops = {
 };
 
 static char *ushield_devnode(const struct device *dev, umode_t *mode) {
-    if (mode) {
+    if (mode)
         *mode = 0666;
-    }
     return NULL;
 }
+
+/* ------------------------------------------------------------------------- */
+/* Module lifecycle                                                          */
+/* ------------------------------------------------------------------------- */
 
 static int __init ushield_init(void) {
     int ret;
 
-    pr_info("Initializing Ring 0 driver...\n");
+    pr_info("initializing Ring 0 driver...\n");
 
-    ring_buf = kmalloc(sizeof(struct ushield_ring_buffer), GFP_KERNEL);
+    ring_order = get_order(sizeof(struct ushield_ring_buffer));
+    ring_buf = (struct ushield_ring_buffer *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, ring_order);
     if (!ring_buf) {
-        pr_err("Failed to allocate ring buffer memory\n");
+        pr_err("failed to allocate telemetry ring (%lu bytes)\n",
+               (unsigned long)sizeof(struct ushield_ring_buffer));
         return -ENOMEM;
     }
-    memset(ring_buf, 0, sizeof(struct ushield_ring_buffer));
-
-    spin_lock_init(&registry.lock);
-    registry.count = 0;
-    registry.rule_count = 0;
-    registry.master_daemon_pid = 0;
     ring_buf->capacity = USHIELD_RING_CAPACITY;
 
-    ret = alloc_chrdev_region(&dev_num, 0, 1, DEVICE_NAME);
+    spin_lock_init(&registry.lock);
+    registry.master_daemon_pid = 0;
+    registry.containers_count = 0;
+    registry.rule_count = 0;
+
+    ret = alloc_chrdev_region(&ushield_dev, 0, 1, USHIELD_DEVICE_NAME);
     if (ret < 0) {
-        pr_err("Failed to allocate major/minor region (err: %d)\n", ret);
-        goto fail_free_ring;
+        pr_err("alloc_chrdev_region failed: %d\n", ret);
+        goto fail_ring;
     }
 
-    cdev_init(&ushield_cdev, &fops);
+    cdev_init(&ushield_cdev, &ushield_fops);
     ushield_cdev.owner = THIS_MODULE;
-
-    ret = cdev_add(&ushield_cdev, dev_num, 1);
+    ret = cdev_add(&ushield_cdev, ushield_dev, 1);
     if (ret < 0) {
-        pr_err("Failed to add cdev (err: %d)\n", ret);
-        goto fail_unregister;
+        pr_err("cdev_add failed: %d\n", ret);
+        goto fail_region;
     }
 
-    ushield_class = class_create(CLASS_NAME);
+    ushield_class = class_create(USHIELD_CLASS_NAME);
     if (IS_ERR(ushield_class)) {
         ret = PTR_ERR(ushield_class);
-        pr_err("Failed to create class (err: %d)\n", ret);
+        pr_err("class_create failed: %d\n", ret);
         goto fail_cdev;
     }
-
     ushield_class->devnode = ushield_devnode;
 
-    ushield_device = device_create(ushield_class, NULL, dev_num, NULL, DEVICE_NAME);
+    ushield_device = device_create(ushield_class, NULL, ushield_dev, NULL, USHIELD_DEVICE_NAME);
     if (IS_ERR(ushield_device)) {
         ret = PTR_ERR(ushield_device);
-        pr_err("Failed to create device (err: %d)\n", ret);
+        pr_err("device_create failed: %d\n", ret);
         goto fail_class;
     }
 
-    pr_info("Driver registered at /dev/%s (Major: %d, Minor: %d)\n", DEVICE_NAME, MAJOR(dev_num),
-            MINOR(dev_num));
-
+    ushield_produce_event_req(USHIELD_EVENT_REQ_INITIALIZE, "module initialized (ABI 0x%08x)\n",
+                              USHIELD_ABI_VERSION);
+    pr_info("/dev/%s ready (major %d, minor %d)\n", USHIELD_DEVICE_NAME, MAJOR(ushield_dev),
+            MINOR(ushield_dev));
     return 0;
 
 fail_class:
     class_destroy(ushield_class);
 fail_cdev:
     cdev_del(&ushield_cdev);
-fail_unregister:
-    unregister_chrdev_region(dev_num, 1);
-fail_free_ring:
-    kfree(ring_buf);
+fail_region:
+    unregister_chrdev_region(ushield_dev, 1);
+fail_ring:
+    free_pages((unsigned long)ring_buf, ring_order);
+    ring_buf = NULL;
     return ret;
 }
 
 static void __exit ushield_exit(void) {
-    device_destroy(ushield_class, dev_num);
+    for (uint32_t i = 0; i < registry.rule_count; i++) {
+        struct ushield_target_rule *rule = registry.target_rules[i];
+        if (!rule)
+            continue;
+        for (uint32_t j = 0; j < rule->layer_count; j++)
+            kfree(rule->layers[j]);
+        for (uint32_t j = 0; j < rule->patch_count; j++)
+            kfree(rule->patches[j]);
+        kfree(rule);
+    }
+    registry.rule_count = 0;
+
+    while (registry.containers_count > 0)
+        ushield_container_delete(registry.containers_count - 1);
+
+    device_destroy(ushield_class, ushield_dev);
     class_destroy(ushield_class);
     cdev_del(&ushield_cdev);
-    unregister_chrdev_region(dev_num, 1);
+    unregister_chrdev_region(ushield_dev, 1);
 
     if (ring_buf) {
-        kfree(ring_buf);
+        free_pages((unsigned long)ring_buf, ring_order);
+        ring_buf = NULL;
     }
 
-    pr_info("Driver unloaded cleanly from Ring 0\n");
+    pr_info("unloaded cleanly\n");
 }
 
 module_init(ushield_init);
