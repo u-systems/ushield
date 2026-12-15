@@ -1,155 +1,350 @@
-# µShield (ushield)
+<div align="center">
 
-> *Status: Work In Progress (WIP) — Active Pre-v0.1 Development*
+# µShield
 
-**µShield** is an ultra-lightweight, high-performance **Synthetic Kernel Emulation & Hot-Patchable Sandbox Engine** written in pure C (C11). Designed to completely bypass heavy container runtime stacks (Docker, containerd) and high-overhead VM emulators (gVisor, QEMU), µShield operates via direct cooperation between a privilege-separated user-space daemon (`ushieldd`) and a custom Ring 0 Linux Kernel Module (`ushield.ko`) powered by eBPF LSM hooks.
+**A synthetic kernel emulator and hot-patchable sandbox.**
 
-By collapsing every system boundary—syscalls, file descriptors, filesystem paths, registers, environment variables, and kernel interfaces—into a universal policy matrix, µShield provides gVisor-like virtualization control and Frida-like live dynamic hooking at native Ring 0 execution speed.
+A thin Ring 0 policy plane between an untrusted workload and the real kernel.
+
+<sub>C11 · Linux 6.x · module GPL-2.0 · daemon MIT · WIP</sub>
+
+No guest kernel. No hypervisor. No runtime stack. Just the hardware MMU as the
+memory firewall and a native fast path, with live Ring 3 control when you want it.
+
+[Why](#why-µshield) · [Architecture](#architecture) · [Privilege Model](#privilege--isolation-model) · [Model](#the-model) · [Runtime](#runtime-capabilities--ring-3-primitives) · [Using It](#using-it) · [Development Log](#development-log)
+
+</div>
+
+<p align="center">
+  <img src="examples/terminal.svg" alt="Building, loading, testing and unloading uShield" width="760">
+</p>
 
 ---
 
-## Architecture Overview
+## Why µShield
+
+Modern workload isolation forces an uncomfortable compromise between speed, footprint, and security. In practice, every mainstream architecture asks you to pick two and sacrifice the third, usually by stacking more software between your code and the hardware.
+
+### The Problem with Existing Boundaries
+
+Containers give you near-native speed and a tiny footprint because they do not virtualize anything at all. Docker and containerd combine Linux namespaces, cgroups, seccomp filters, and LSMs to restrict what a process can see, while still pointing its entire syscall surface directly at the host kernel. That design creates three structural weaknesses:
+
+- **The host kernel is the security wall.** A single vulnerability in any reachable syscall, filesystem driver, or subsystem like `io_uring` becomes a direct container escape. Your isolation is only as strong as the least-audited code path in the host kernel.
+- **The runtime itself is a privileged attack surface.** Components like `runc`, containerd, shims, CNI plugins, and OCI hooks run with elevated privileges on the host, adding thousands of lines of code that carry their own CVE history.
+- **Sharing is coarse and inflexible.** Namespaces are largely all-or-nothing boundaries. Exposing a single host socket to a container or wiring two sandboxes together without widening the attack surface requires awkward workarounds.
+
+When container isolation is not strong enough, teams turn to userspace kernels or virtual machines. gVisor intercepts every syscall and reimplements a Linux kernel in userspace, trading away native speed for a massive Go codebase. Firecracker and QEMU provide a strong hypervisor boundary, but you pay for it by booting a full guest kernel and relying on complex virtualized device models where a single emulation bug breaks containment.
+
+### Starting from First Principles
+
+To escape that trade-off, µShield starts from a simple observation about what an untrusted program actually does while it runs. Over 99% of a process's execution consists of reading and writing its own memory, running instructions on the CPU, and interacting with resources it was already granted.
+
+Instead of reimplementing memory isolation in software or trapping every operation in userspace, µShield lets the silicon enforce the fast path:
+
+1. **The CPU's MMU is already a hardware memory firewall.** On every single memory load, store, and instruction fetch, the processor's Memory Management Unit checks page-table permissions automatically. Rather than building a software translation layer, µShield simply programs those page permissions directly and marks every memory region the workload is not allowed to touch as inaccessible. Valid accesses run natively on bare metal with zero interception and zero overhead. The moment a target touches a forbidden page, the hardware raises a fault straight into Ring 0, where µShield decides whether to kill, pause, log, or synthesize a reply.
+2. **Only boundary-moving syscalls need mediation.** The vast majority of Linux syscalls cannot alter page mappings or cross privilege boundaries. Intercepting all 400+ syscalls wastes CPU cycles and bloats the trusted computing base. µShield uses an allow-by-default syscall gate that mediates only the narrow set of operations capable of moving the firewall or escaping containment (`mmap`, `mprotect`, `mremap`, `ptrace`, `process_vm_*`, `userfaultfd`, `io_uring`, `bpf`, `keyctl`, `mount`, device `mmap`, `/proc/self/mem`, `execve`, and `fork`/`clone`), along with any additional syscalls an operator blacklists live at runtime. Everything else passes straight through to the host kernel at native speed.
+
+### What This Unlocks
+
+- **Microseconds to start, kilobytes of state.** There is no guest kernel to boot, no container daemon hierarchy, and a trusted computing base of a few thousand lines of C11.
+- **A drastically smaller attack surface.** Risky host kernel subsystems are denied or emulated in Ring 0 before they ever reach vulnerable host code paths.
+- **Granular resource sharing without virtual bridges.** Grant a sandbox access to a single host socket, expose one sandbox service to the host, or connect two sandboxes directly as a live policy rule.
+- **gVisor-style virtualization and Frida-style control at Ring 0 speed.** Inspect, trap, and rewrite syscall and resource behavior live from ordinary Ring 3 C functions, without rebuilding the kernel, unloading the module, or restarting the workload.
+
+---
+
+## Architecture
+
+µShield enforces a strict separation between unprivileged API surfaces, the privileged supervisor, ordinary self-containing processes, and the Ring 0 kernel module:
 
 ```text
-┌─────────────────────────────────────────────────────────────────────────────┐
-│ USERSPACE (ushieldd - Privilege-Separated Control & API Engine)             │
-│                                                                             │
-│  ┌─────────────────────────────┐         ┌──────────────────────────────┐   │
-│  │ ushieldd-http (API/Web UI)  │         │ ushieldd-core (Master)       │   │
-│  │ • Unprivileged (UID 1000)   │  socket │ • Master Supervisor (UID 0)  │   │
-│  │ • Self-Sealed (No /dev)     │◄─pair──►│ • Handles /dev/ushield       │   │
-│  │ • Serves REST API / Web UI  │   IPC   │ • Executes Ring 3 Hooks  ────┼   │
-│  └─────────────────────────────┘         └──────────────┬───────────────┘   │
-└─────────────────────────────────────────────────────────┼───────────────────┼
-                                                          │ /dev/ushield      │
-                                                          │ (IOCTL / mmap)    │ Ring 3 Upcall
-┌─────────────────────────────────────────────────────────┴───────────────────┼┐ Loop
-│ KERNELSPACE (ushield.ko - Ring 0 Control & Emulation Plane)                 ││ (Hook Execution)
-│                                                                             ││
-│  ┌───────────────────────────────────────────────────────────────────────┐  ││
-│  │ LAYERED ENVIRONMENT DEFINITION ENGINE (Base + Stackable Deltas)       │  ││
-│  │   [ Base Template ] ──► [ Delta 1: Mounts ] ──► [ Delta 2: Syscalls ] │  ││
-│  └──────────────────────────────────┬────────────────────────────────────┘  ││
-│                                     │ Evaluates Policy                      ││
-│  ┌──────────────────────────────────▼────────────────────────────────────┐  ││
-│  │ UNIVERSAL ENFORCEMENT & EMULATION MATRIX                              │  ││
-│  │   Primitives: (ALLOW | DENY | HOOK) | LOG                             │  ││
-│  │   Targets:    Syscalls, File Descriptors, Files, Memory (mmap), Regs  │  ││
-│  └──────────────────────────────────┬────────────────────────────────────┘  ││
-│                                     │ Intercepts & Dispatches Upcall        ││
-│  ┌──────────────────────────────────▼────────────────────────────────────┐  ││
-│  │ • Intercepts Syscall / Resource Access ───────────────────────────────┼──┘│
-│  │ • Packs Execution Context (ushield_hook_ctx: Syscall NR, Args, Regs)  │   │
-│  │ • Suspends Target Thread ──► Dispatches Upcall to Ring 3 Handler      │   │
-│  │ • Applies Synthetic Return / Fault Injection ──► Resumes Target       │   │
-│  │ • Pre-Exec Target Child Sealing (Zero-Instruction Window Lock)        │   │
-│  │ • Lockless Nanosecond Telemetry Streaming (mmap Ring Buffer)          │   │
-│  └───────────────────────────────────────────────────────────────────────┘   │
-└──────────────────────────────────────────────────────────────────────────────┘
+  USERSPACE (Ring 3)
+  ┌───────────────────────────┐       ┌──────────────────────────────────┐
+  │ ushieldd-http             │       │ ushieldd-core (Supervisor)       │
+  │ • Unprivileged, sealed    │       │ • Holds supervisor_pid           │
+  │ • REST API / Web UI       │◄─────►│ • Global /dev/ushield control    │
+  │ • Zero /dev/ushield access│  IPC  │ • Runs Ring-3 HOOK/EMULATE code  │
+  └───────────────────────────┘(unix) └───────┬──────────────▲───────────┘
+                                              │              │
+  ┌───────────────────────────────────┐       │ ioctl()      │ Upcall Loop
+  │ Any User / Process / Python SDK   │       │ + mmap()     │ (ushield_hook_ctx)
+  │ • Direct /dev/ushield UAPI        ├───┐   │ ring         │
+  │ • Self-containment (SEAL_SELF)    │   │   │              │
+  │ • Scoped to own containers only   │   │   │              │
+  └───────────────────────────────────┘   │   │              │
+                                          ▼   ▼              │
+  ════════════════════════════════════ /dev/ushield ═════════╪══════════════
+  KERNELSPACE (ushield.ko - Ring 0)                          │
+  ┌──────────────────────────────────────────────────────────┴───────────┐
+  │ 1. Privilege & Ownership Gate (Supervisor vs. Owner vs. Shared ACL)  │
+  │ 2. Layered Environment:  Base ─► Δ Mounts ─► Δ Env ─► Live Rules     │
+  │ 3. Hardware & Syscall Enforcement:                                   │
+  │    • MMU Page Firewall (native fast path; faults trap to Ring 0)     │
+  │    • Syscall & Resource Gate:                                        │
+  │        ALLOW   ─► pass natively to Host Linux Kernel                 │
+  │        DENY    ─► block immediately (SIGKILL or override_errno)      │
+  │        HOOK    ─► upcall to Ring 3 observer, then execute kernel     │
+  │        EMULATE ─► upcall to Ring 3 synthesizer, skip host kernel     │
+  │        LOG     ─► append nanosecond event to lock-free mmap ring     │
+  └───────────────────────────────────────┬──────────────────────────────┘
+                                          │ traps & enforces
+                                          ▼
+                         ┌─────────────────────────────────┐
+                         │ Target Workload (Ring 3, Sealed)│
+                         └─────────────────────────────────┘
 ```
 
----
-
-## Key Technical Specifications
-
-### 1. Privilege-Separated User-Space Controller (`ushieldd`)
-
-- **Zero External Dependencies:** Statically linked C11 binary.
-- **Privilege Separation (PrivSep):** The daemon splits into two isolated execution contexts upon launch:
-    1. **`ushieldd-core` (Master Supervisor):** Runs as `root` (UID 0), registers with `ushield.ko`, retains exclusive administrative access to `/dev/ushield`, acts as an internal RPC router, and executes Ring 3 upcall hook handlers.
-    2. **`ushieldd-http` (API Worker):** Spawns via `fork()`, drops privileges to an unprivileged user (`nobody`/`uid 1000`), closes `/dev/ushield` descriptors, and self-seals via `USHIELD_IOC_SEAL_SELF`.
-- **Isolated Control IPC:** `ushieldd-http` communicates with `ushieldd-core` strictly across an anonymous `AF_UNIX` `socketpair` IPC bridge. An RCE in the Web stack cannot issue `ioctl` commands or tamper with Ring 0.
-- **Embedded Control Plane:** Embedded Single-Page Web UI served directly from C bytecode. Simple file-based configuration via `ushield.conf`.
-
-### 2. Layered Environment Engine (Base Templates + Delta Layers)
-
-- **Base Layers:** Environments are constructed starting from a fundamental host visibility profile:
-  - `USHIELD_BASE_BARE`: Empty root filesystem with minimal standard dev stubs.
-  - `USHIELD_BASE_MINIMAL`: Stripped distribution base containing essential runtime libraries (`glibc`).
-  - `USHIELD_BASE_HOST_REFLECT`: Full host system reflection with read-only copy-on-write (COW) file semantics.
-- **Stackable Delta Layers:** Sequential, non-destructive modifications stacked on top of the base layer:
-  - Dynamic mount additions/masking (e.g. mask `/etc/shadow`, isolate `/tmp` as `tmpfs`).
-  - Environment variable filter/injection lists.
-  - Asymmetric namespace isolation (`CLONE_NEWPID`, `CLONE_NEWNET`, `CLONE_NEWNS`).
-
-### 3. Universal Policy Matrix: `(ALLOW | DENY | HOOK) | LOG`
-
-Every monitored resource (Syscalls, File Descriptors, Filesystem Paths, Registers, Kernel Interfaces) is governed by an orthogonal 2-bit action tuple:
-- **`ALLOW`**: Permit operation to pass down to the host Linux kernel.
-- **`DENY`**: Intercept and block operation (default action: send `SIGKILL` or return custom `override_errno` such as `-EPERM`, `-EACCES`, or `-ENOENT`).
-- **`HOOK`**: Bypass host kernel implementation entirely and dispatch execution to registered user-space (Ring 3) handlers, synthesizing responses or injecting emulated state.
-- **`LOG`** (Bitwise Flag): Stream zero-copy nanosecond telemetry events to user space regardless of the action taken.
-
-### 4. Ring 3 Programmable Upcall Hooking & Hot-Patching Engine
-
-- **Zero-Kernel-Recompile Hot-Patching:** Modify binary execution behavior live from Ring 3 without unloading `ushield.ko` or writing kernel code. Write standard C functions in user space to hot-patch kernel responses dynamically.
-- **Standardized Execution Frame (`ushield_hook_ctx`):** When an operation is set to `HOOK`, Ring 0 traps the target thread and packs its exact execution context into an ABI-aligned frame:
-  ```c
-  struct ushield_hook_ctx {
-      uint32_t target_pid;
-      uint32_t syscall_nr;
-      uint64_t args[6];         /* Register arguments (rdi, rsi, rdx, r10, r8, r9) */
-      uint64_t instruction_ptr; /* Target RIP */
-      uint32_t resource_type;   /* SYSCALL, FD, FILE, NET, REG */
-  };
-  ```
-- **Synchronous Upcall Execution Loop:**
-  $$\text{Target Binary (Ring 3)} \xrightarrow{\text{Syscall}} \text{Ring 0 Trap} \xrightarrow{\text{Fast IPC Upcall}} \text{Ring 3 Hook Handler} \xrightarrow{\text{Synthetic Result}} \text{Ring 0} \xrightarrow{\text{Resume/Return}} \text{Target Binary}$$
-  1. Target binary triggers a hooked resource/syscall.
-  2. Ring 0 freezes the target thread and dispatches the packed `ushield_hook_ctx` frame to the registered Ring 3 handler via fast IPC.
-  3. Ring 3 handler evaluates inputs in standard user-space C logic and returns synthetic output data (e.g., custom return value, fake buffer, or fault code).
-  4. Ring 0 patches the target's return registers and unblocks target thread execution instantly.
-
-### 5. Synthetic Kernel Emulation & Inline Fault Injection
-
-- **Host Kernel Exploit Mitigation:** Mitigates kernel-sharing vulnerabilities inherent to Docker/containerd. Untrusted binaries calling risky or un-vetted kernel subsystems (e.g., `io_uring`, `bpf`) are trapped in Ring 0 and answered by synthetic emulation handlers without ever executing host kernel code paths.
-- **Programmable Fault Injection & Software Fuzzing:** Stress-test binary error-handling paths by dynamically forcing syscall failure states, injecting custom return codes, or simulating hardware I/O failures.
-
-### 6. Ring 0 Introspection & Event-Driven Hot-Patching
-
-- **Live Execution Control:** Atomic `USHIELD_IOC_PAUSE_TARGET` and `USHIELD_IOC_RESUME_TARGET` control allows supervisors to freeze target binaries mid-execution (`SIGSTOP`/LSM hold) for deep inspection.
-- **Deep Memory & FD Visibility:** Full visibility into target process memory structures (`task_struct->mm->mmap`) and file descriptor tables (`files_struct`), enabling live memory dumps and transparent I/O tapping across `stdin`, `stdout`, `stderr`, and network sockets.
-- **Stateful Hot-Patching:** Dynamic policy updates in Ring 0 based on runtime telemetry triggers (e.g., automatically transition a syscall rule from `ALLOW` to `HOOK` after $N$ calls).
+In userspace, `ushieldd-http` drops privileges, closes `/dev/ushield`, and seals itself at startup, talking to `ushieldd-core` exclusively over an anonymous `AF_UNIX` `socketpair`. Even a full compromise of the external HTTP layer cannot issue `ioctl` commands to `ushield.ko`. Meanwhile, `ushieldd-core` acts as the single supervisor, consuming the lock-free `mmap` telemetry stream and executing synchronous Ring 3 upcall handlers whenever a rule triggers `HOOK` or `EMULATE`.
 
 ---
 
-## API & Control Capabilities
+## Privilege & Isolation Model
 
-The REST API (and matching Web UI) exposes complete control over the sandbox engine:
+µShield is built on a single-supervisor, owner-first, ACL-granular access model.
 
-| Endpoint Group | Description |
+### The Supervisor
+
+Exactly one process holds the role of Supervisor (`supervisor_pid`). A root process claims it with `USHIELD_IOC_REGISTER_SUPERVISOR` and releases it with `USHIELD_IOC_UNREGISTER_SUPERVISOR`, and only one live Supervisor may hold the role at a time. The Supervisor can read, change, and write everything in the system: it sees every container, process, delta layer, rule, ACL entry and telemetry event, can mutate any object, register or remove any target, and sets the global policy that governs what everyone else may do.
+
+### The Owner
+
+Whoever creates a resource owns it, and an owner always has full access to what it owns. Creating a resource never requires being the Supervisor: any process, including a low-privileged user, may create a container, seal itself into it, and start processes, provided the Supervisor's rules allow creation. By default a principal can only see and touch the containers and processes it owns; everything else is invisible and unreachable. Principals that share an owner identity (for example, two processes of the same user) share ownership by design.
+
+### ACLs: granular sharing
+
+An owner, or the Supervisor, can grant or strip other principals explicit access to owned objects through ACL entries. Each entry names a principal (a uid or a pid) and a 32-bit permission mask, so sharing is enforced at the bit level:
+
+- Data and domains: `READ`, `WRITE`, `EXEC`, `FS`, `NET`, `ENV`, `PROC`, `MGMT`.
+- Object verbs: `VIEW`, `CONFIGURE`, `START`, `STOP`, `PAUSE`, `DUMP`, `DELETE`, `SHARE`.
+
+Convenience presets package the common cases without hiding the bits underneath:
+
+| Preset | Expands to |
 | --- | --- |
-| **`POST /api/auth/login`** | Authenticates against `ushield.conf` creds; returns session token. |
-| **`POST /api/binary/upload`** | Uploads target ELF binaries for sandboxed execution. |
-| **`GET /api/binary/download`** | Retrieves stored binaries or execution artifacts. |
-| **`POST /api/sandbox/create`** | Configures base templates, stackable delta layers, and universal policy matrices. |
-| **`POST /api/sandbox/execute`** | Spawns sandboxed execution with pre-exec sealing and real-time telemetry streaming. |
-| **`POST /api/sandbox/pause`** | Freezes a target process mid-execution (`SIGSTOP`) for live memory inspection. |
-| **`POST /api/sandbox/resume`** | Resumes execution of a paused target process (`SIGCONT`). |
-| **`POST /api/sandbox/hotpatch`** | Dynamically updates target rule matrices and Ring 3 hooks in Ring 0 while process is running. |
-| **`GET /api/telemetry/stats`** | Fetches low-latency ring buffer metrics and intercepted syscall/emulation logs. |
-| **`WS /api/sandbox/attach`** | Interactive real-time stream directly into running sandboxes. |
+| `OBSERVER` | `VIEW \| READ \| DUMP` |
+| `OPERATOR` | `OBSERVER \| START \| STOP \| PAUSE \| WRITE` |
+| `ADMIN` | `OPERATOR \| CONFIGURE \| DELETE \| SHARE \| MGMT \| FS \| NET \| ENV \| PROC \| EXEC` |
+
+### Supervisor rules
+
+The Supervisor defines what non-supervisors may create and do: create containers, register target binaries, seal and start processes, and hand out ACL entries. That policy is the gate that turns "a low-privileged user can spin up a container" into a controlled decision rather than a hard-coded permission.
 
 ---
 
-## Development Roadmap
+## The Model
 
-- [x] **Phase 0:** Project layout, Makefile build system, and isolated QEMU/KVM dev VM setup.
-- [x] **Phase 1:** Core LKM skeleton (`ushield.ko`) & character device registration (`/dev/ushield`).
-- [ ] **Phase 2:** Bare-metal C daemon (`ushieldd`), `ushield.conf` parser, and embedded Web UI.
-- [x] **Phase 3:** Zero-copy `mmap` ring buffer telemetry transport.
-- [x] **Phase 4:** PrivSep daemon split, process hierarchy identity registry, and path-based target registration (`USHIELD_IOC_REGISTER_TARGET`).
-- [ ] **Phase 5:** Universal Policy Matrix `(ALLOW | DENY | HOOK) | LOG` & eBPF LSM syscall interception with Ring 3 Upcall Hook Dispatcher (`USHIELD_IOC_REGISTER_HOOK` + `ushield_hook_ctx` loop).
-- [x] **Phase 6:** Layered Environment Engine (Base Templates + Delta Layer Mount/Env stacker).
-- [ ] **Phase 7:** Synthetic Kernel Emulation & Inline Fault Injection Engine (`DENY_ERRNO`, `EMULATE`).
-- [ ] **Phase 8:** Ring 0 Target Introspection (VMA mmap dumping, FD tapping, atomic Pause/Resume).
-- [ ] **Phase 9 (Future):** HTTP library replaced by [`uhttp`](https://github.com/u-systems/uhttp) when production-ready.
+Every policy, environment, and runtime event in µShield maps to a small, composable tree that serializes cleanly to JSON and can be manipulated live from userspace:
+
+| Concept | Role in the System |
+| :--- | :--- |
+| **Base layer** | The starting filesystem and host visibility profile for an environment: `BARE`, `MINIMAL`, or `HOST_REFLECT`. |
+| **Delta layer** | A stackable, non-destructive modification pushed on top of a base layer (mount masks, overlays, environment filters). Deltas accumulate in order. |
+| **Container** | A named isolation context combining a base layer, stacked delta layers, an owner (`PID`), a permission mask (`RO`, `WO`, `XO`), resource rules, and bound processes. |
+| **Process** | A sealed target workload running inside a container (tracked by host PID and internal slot index), capable of holding process-specific rule overrides. |
+| **Rule** | A single policy decision attached to a resource (`syscall`, `fd`, `file`, `net`, `env`, `proc`, `mem`): `ALLOW`, `DENY`, `HOOK`, or `EMULATE`, optionally combined with `LOG`. |
+| **Event** | A nanosecond-timestamped telemetry record (`create`, `start`, `pause`, `stop`, `delete`, `dump`, `configure`, `read`, `write`, `execute`, or policy denial) streamed via the lock-free `mmap` ring. |
+
+A container owns processes, both containers and processes own rules, delta layers shape the runtime environment, and events record every state transition in real time.
 
 ---
 
-## License & Authorship
+## Runtime Capabilities & Ring-3 Primitives
 
-Developed independently by [tralsesec](https://github.com/tralsesec) under [µSystems](https://github.com/u-systems). 
+Everything µShield exposes to userspace operates **live at runtime**. From standard Ring 3 C code, any supervisor or self-containing application can import `include/ushield_uapi.h` and combine the following primitives dynamically:
 
-* **Kernel Module (`ushield.ko`):** Licensed under the GNU General Public License v2.0 (GPL-2.0).
-* **User-Space Daemon (`ushieldd`):** Licensed under the MIT License.
+### 1. Live Syscall & Resource Hooking (`hook` and `emulate`)
+
+When binary containment is not enough, µShield lets you reach directly into a running target from Ring 3 in plain C:
+
+- **`hook(resource, handler)` (Read / Observe):** Non-destructive runtime observation. When the target invokes a hooked syscall or touches a monitored resource, Ring 0 briefly suspends the thread, packs its exact CPU registers (`rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9`) and instruction pointer (`RIP`) into a `ushield_hook_ctx` frame, and invokes your Ring 3 C callback. Once your handler inspects or logs the call, the host kernel executes the original operation untouched.
+- **`emulate(resource, handler)` (Write / Synthesize):** Complete kernel-call replacement and fault injection. Ring 0 traps the call, delivers `ushield_hook_ctx` to your Ring 3 C handler, and skips the host kernel entirely. Your handler can inspect or rewrite arguments, fabricate synthetic return values, populate userspace buffers with virtualized data, or inject custom `errno` failures before Ring 0 resumes the target thread.
+
+```c
+emulate(SYS_openat, my_open);   /* synthesize filesystem responses live in C */
+hook(SYS_connect, log_conn);    /* observe outbound sockets without blocking  */
+```
+
+Because hooks and emulators are registered per resource via `ioctl`, the cost is paid strictly on the exact call you choose to intercept. Unhooked paths continue running at native speed.
+
+### 2. Hot-Patchable Policy Matrix & Live Resource Wiring
+
+Every resource class (`USHIELD_RES_SYSCALL`, `USHIELD_RES_FD`, `USHIELD_RES_FILE`, `USHIELD_RES_NET`, `USHIELD_RES_ENV`, `USHIELD_RES_PROC`, `USHIELD_RES_MGMT`) is governed by an orthogonal action tuple (`ALLOW`, `DENY`, `HOOK`, `EMULATE`) bitwise-OR'd with `LOG`.
+
+- **Zero-downtime rule updates:** Add, overwrite, or delete rules on an active container or running process at any moment. You can start a binary under permissive `ALLOW | LOG` rules, observe its behavior, and flip a specific syscall or file path to `DENY` or `EMULATE` mid-execution.
+- **Custom fault responses:** Configure `DENY` rules with an explicit `override_errno` (such as `-EPERM`, `-EACCES`, or `-ENOENT`) to test error-handling paths cleanly without terminating the target.
+- **Surgical cross-boundary sharing:** Push delta layers or resource rules at runtime to expose a single host file or UNIX socket into a container, or export a socket/service out of a sealed container to the host without opening broader namespaces.
+
+### 3. Atomic Execution Control & Ring-0 Introspection
+
+Supervisors can inspect and control sealed workloads directly from Ring 3 without attaching `ptrace` (leaving `TracerPid` clean and avoiding ptrace-detection anti-debugging):
+
+- **Atomic pause and resume:** Freeze any running target process mid-execution (`USHIELD_IOC_PAUSE_TARGET`) and resume it cleanly (`USHIELD_IOC_RESUME_TARGET`) while inspecting memory or hot-patching its rule matrix.
+- **Live state export and dumping (`DUMP` / `READ`):** Inspect and extract virtual memory regions (VMAs), open file descriptors, and container state from Ring 0 while the target is paused or running.
+- **Pre-exec sealing & self-containment:** Register target binaries so child processes are sealed before their first userspace instruction executes, or call `USHIELD_IOC_SEAL_SELF` from inside an application to drop privileges into a sealed container on the fly.
+
+### 4. Zero-Copy Nanosecond Telemetry (`mmap` Ring Buffer)
+
+Every logged syscall, rule hit, policy denial, and container lifecycle transition is written into a lock-free shared-memory ring buffer mapped directly into userspace (`mmap` on `/dev/ushield`). Consumers read `ushield_event` entries directly from memory with nanosecond timestamps and zero syscall overhead per event.
+
+### Why Live Runtime Control Is a Superpower
+
+Traditional sandboxes and hypervisors bake configuration into static images or boot-time parameters: changing a policy or injecting a fault means rebuilding an image, reloading a kernel module, or restarting the workload from scratch. Because µShield mutates every container, delta layer, and rule table **live in Ring 0 without recompiles, reloads, or restarts**, the entire kernel policy plane becomes programmable at runtime:
+
+- **Scriptable Automation & CI/CD (Upcoming Python SDK):** A thin Python library built directly on top of the `ushield` UAPI will expose container creation, live rule patching, fault injection, and telemetry streaming in a few lines of Python, making deterministic security testing, fuzzing harnesses, and automated sandbox pipelines effortless to wire into CI/CD.
+- **Foundation for `uvm`, `udb`, and `ufuzz`:** Because µShield combines hardware MMU page-fault trapping, atomic pause/resume, VMA/FD dumping, and zero-`ptrace` Ring 0 introspection, it serves directly as the execution substrate for the upcoming µSystems suite:
+  - **`uvm`:** A lightweight workstation and GUI layer (served via `uhttp`) built on top of µShield with pre-configured distro templates, visual resource wiring, and instant snapshots, giving you a QEMU/VMware-style workflow without booting a guest kernel.
+  - **`udb`:** A next-generation debugger driven by hardware memory traps and live syscall synthesis instead of slow `ptrace` single-stepping.
+  - **`ufuzz`:** A native-speed fuzzer that pairs MMU fault catching with deterministic `emulate()` fault injection across files, sockets, and syscalls.
+---
+
+## Using It
+
+The userspace control plane communicates with `ushield.ko` through `ioctl` commands on `/dev/ushield` and a shared `mmap` telemetry ring. All structures and command macros are defined in `include/ushield_uapi.h`.
+
+### 1. Claim Supervisor Control & Create a Container
+
+A supervisor registers itself globally, defines a container with a base template and permission mask (`USHIELD_PERM_RO`, `USHIELD_PERM_WO`, `USHIELD_PERM_XO`), and pushes stackable delta layers for mounts or environment variables (unprivileged processes can run the exact same container workflow for their own scoped workloads without claiming supervisor):
+
+```c
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <errno.h>
+#include "ushield_uapi.h"
+
+int fd = open("/dev/ushield", O_RDWR);
+
+/* 1. Claim global supervisor status (single supervisor per host) */
+ioctl(fd, USHIELD_IOC_REGISTER_SUPERVISOR);
+
+/* 2. Create a container with a minimal base profile and read/exec permissions */
+ushield_container_spec_t box = {
+    .base_template = USHIELD_BASE_MINIMAL,
+    .permissions   = USHIELD_PERM_RO | USHIELD_PERM_XO
+};
+ioctl(fd, USHIELD_IOC_CONTAINER_CREATE, &box);
+```
+
+### 2. Register and Seal a Target Process
+
+Bind a binary to the policy engine so execution starts inside the sealed environment:
+
+```c
+ushield_target_config_t cfg = {
+    .binary_path       = "/bin/app",
+    .base_template     = USHIELD_BASE_MINIMAL,
+    .default_perm_mask = USHIELD_PERM_READ | USHIELD_PERM_EXEC
+};
+ioctl(fd, USHIELD_IOC_REGISTER_TARGET, &cfg);
+```
+
+### 3. Hot-Patch Rules, Wire Resources & Inspect Live State
+
+While the container and target process are actively running, you can modify resource permissions, inject rules, expose or mask paths, pause execution, or export state snapshots without restarting anything:
+
+```c
+/* Block and log openat (syscall 257) live with -EPERM */
+ushield_resource_patch_t deny_open = {
+    .binary_path    = "/bin/app",
+    .resource_type  = USHIELD_RES_SYSCALL,
+    .resource_id    = 257,
+    .action         = USHIELD_ACTION_DENY | USHIELD_ACTION_LOG,
+    .override_errno = -EPERM
+};
+ioctl(fd, USHIELD_IOC_PATCH_RESOURCE, &deny_open);
+
+/* Freeze the target atomically, dump/inspect state, and resume */
+ioctl(fd, USHIELD_IOC_PAUSE_TARGET, &target_pid);
+/* ... inspect VMAs / FDs or push updated rules / export artifacts ... */
+ioctl(fd, USHIELD_IOC_RESUME_TARGET, &target_pid);
+```
+
+### 4. Stream Live Telemetry
+
+Map the kernel ring buffer once and consume nanosecond events directly from shared memory:
+
+```c
+struct ushield_ring_buffer *ring =
+    mmap(NULL, sizeof(*ring), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+
+/* Consume ring->events[tail..head] in zero-copy shared memory */
+```
+
+See `include/ushield_uapi.h` for the complete ABI, including `USHIELD_IOC_SEAL_SELF`, delta layer stacking, container lifecycle controls (`START`, `STOP`, `DELETE`, `DUMP`), and Ring-3 upcall hook registration.
+
+---
+
+## Development Log
+
+### Current Stance
+
+| Area | State |
+| :--- | :--- |
+| `ushield.ko` builds (`modpost` + BTF) and loads; `/dev/ushield` | ✅ working |
+| Control `ioctl`s, target registry, delta layers, resource patches | ✅ working |
+| Lock-free telemetry ring (`mmap`), decoded by the daemon/test | ✅ working |
+| Container/process lifecycle skeleton | ✅ working |
+| `ushieldd` priv-sep daemon, end-to-end smoke test | ✅ working |
+| Supervisor + owner enforcement (`ushield_container_check` / `ushield_process_check`) | ✅ working, but the code still names the role `master_daemon_pid` |
+| Stable ownership identity | ❌ keyed on `pid_t` (recyclable); `pidfd` / `(pid, start_time)` planned |
+| Granular per-principal ACLs (bitmask + presets) | ⏳ not implemented |
+| Supervisor creation rules (gate non-supervisor create / register / seal) | ⏳ not implemented |
+| Supervisor global policy configuration | ⏳ not implemented |
+| Memory firewall | 🚧 in progress |
+| Syscall gate (allow-by-default + hook set) | 🚧 in progress |
+| `EMULATE` / `HOOK` upcall loop | 🚧 in progress |
+| Real namespaces/mounts, introspection (VMA/FD dump) | ⏳ planned |
+| HTTP API / Web UI | ⏳ planned |
+
+**What Ring 0 enforces today.** Every control `ioctl` passes through `ushield_container_check` or `ushield_process_check`. The current supervisor (`cp == master`) bypasses the matrix for everything; the owner of a container or process bypasses it for its own object; everyone else must hold the bit the operation maps to (`MGMT`, `READ`, `WRITE`, `EXEC`), and a failed check streams an `ATTENTION` event. So the supervisor and owner halves of the model are real today; ACLs, supervisor creation rules, and a stable ownership identity are the next steps, and the internal `master` naming is pending the rename to `supervisor`.
+
+Until the firewall and gate land, µShield is not a security boundary, and we do not claim it is.
+
+### Roadmap
+
+- [x] **Phase 0** - project layout, Makefiles, QEMU/KVM dev VM.
+- [x] **Phase 1** - LKM skeleton, `/dev/ushield`, char device.
+- [x] **Phase 2** - canonical UAPI, supervisor registration.
+- [x] **Phase 3** - zero-copy telemetry ring (`mmap`).
+- [x] **Phase 4** - priv-sep daemon, target registry, delta layers, resource patches.
+- [ ] **Phase 5** - syscall gate: mediate the firewall-moving set (seccomp + eBPF LSM).
+- [ ] **Phase 6** - memory firewall: sealed targets + page-permission enforcement.
+- [ ] **Phase 7** - `EMULATE` / `HOOK`: synthetic replies + Ring 3 upcall loop.
+- [ ] **Phase 8** - introspection: VMA/FD dump, atomic pause/resume.
+- [ ] **Phase 9** - HTTP API / Web UI; swap the HTTP layer for `uhttp`.
+
+### Build & Run
+
+Needs a C11 toolchain and the matching kernel headers (plus `dwarves`/`pahole`):
+
+```bash
+sudo apt-get install -y build-essential dwarves "linux-headers-$(uname -r)"
+
+make all                 # ushieldd + ushield.ko + tests
+sudo tests/run_smoke.sh  # build, load, end-to-end smoke test, unload
+```
+
+Or manually:
+
+```bash
+make daemon
+make kernel
+sudo insmod kernel/ushield.ko
+./dist/ushield_smoke
+sudo rmmod ushield
+```
+
+### Layout
+
+```text
+include/ushield_uapi.h   the shared ABI (self-contained, boundary-safe)
+kernel/                  ushield.ko  (main, container, process, event)
+daemon/                  ushieldd     (priv-sep control plane)
+tests/ushield_smoke.c    end-to-end UAPI test
+configs/ushield.conf     runtime config (placeholder)
+examples/terminal.svg    terminal preview
+```
+
+### License & Authorship
+
+Built by **[tralsesec](https://github.com/tralsesec)** under **[µSystems](https://github.com/u-systems)**. Kernel module: **GPL-2.0** · Daemon: **MIT**.

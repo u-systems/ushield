@@ -1,6 +1,23 @@
 #ifndef USHIELD_UAPI_H
 #define USHIELD_UAPI_H
 
+/*
+ * uShield UAPI
+ * ============
+ *
+ * The single shared ABI between the Ring 0 module (ushield.ko) and the
+ * userspace control daemon (ushieldd). This header must stay:
+ *
+ *   - self-contained    : include it verbatim from kernel and userspace;
+ *   - type-stable       : only fixed-width types, no pid_t/uid_t/pointers,
+ *                         so both sides agree byte-for-byte;
+ *   - boundary-safe     : never put kernel pointers or function pointers in a
+ *                         struct that crosses the ioctl() border.
+ *
+ * ABI stability: the layout of every struct here is part of the ABI. Add new
+ * fields only at the end of a struct, and bump USHIELD_ABI_VERSION.
+ */
+
 #ifdef __KERNEL__
 #include <linux/ioctl.h>
 #include <linux/types.h>
@@ -10,183 +27,220 @@
 #include <sys/types.h>
 #endif
 
-#define USHIELD_IOC_MAGIC 's'
-#define USIM USHIELD_IO_MAGIC
+#define USHIELD_ABI_VERSION 0x00010000u /* 0.1.0 */
+#define USHIELD_DEVICE_NAME "ushield"
+#define USHIELD_CLASS_NAME "ushield"
+
+/* ioctl magic: the one and only prefix for every command in this ABI. */
+#define USHIELD_IOC_MAGIC 'u'
+
+/* ------------------------------------------------------------------------- */
+/* Limits (keep these small; they are multiplied by per-object arrays)       */
+/* ------------------------------------------------------------------------- */
 #define USHIELD_MAX_PATH 256
-#define USHIELD_MAX_RULES 4096
+#define USHIELD_NAME_MAX 64
+#define USHIELD_MAX_RULES 256
 #define USHIELD_MAX_DELTA_LAYERS 8
-#define USHIELD_MAX_RESOURCE_PATCHES 32
-#define USHIELD_VERSION 0x00010000
-#define USHIELD_MAX_CHILDREN 4096
-#define USHIELD_MAX_CONTAINERS 4096
+#define USHIELD_MAX_MOUNTS 16
+#define USHIELD_MAX_ENVS 16
+#define USHIELD_MAX_RESOURCE_PATCHES 64
+#define USHIELD_MAX_CONTAINERS 256
+#define USHIELD_MAX_CHILDREN 256
+#define USHIELD_MAX_TARGET_RULES 256
 
-/* Permission Bitmask Categories */
-#define USHIELD_PERM_NONE ((uint8_t)0x00U)
-#define USHIELD_PERM_RO ((uint8_t)(1U << 0))   /* Read-Only. 0x01 */
-#define USHIELD_PERM_WO ((uint8_t)(1U << 1))   /* Write-Only. 0x02 */
-#define USHIELD_PERM_XO ((uint8_t)(1U << 2))   /* Execute-Only. 0x04 */
-#define USHIELD_PERM_FS ((uint8_t)(1U << 3))   /* Filesystem. 0x08 */
-#define USHIELD_PERM_NET ((uint8_t)(1U << 4))  /* Network. 0x10 */
-#define USHIELD_PERM_ENV ((uint8_t)(1U << 5))  /* Environment. 0x20 */
-#define USHIELD_PERM_PROC ((uint8_t)(1U << 6)) /* Processes. 0x40 */
-#define USHIELD_PERM_MGMT ((uint8_t)(1U << 7)) /* Management. 0x80 */
+/* ------------------------------------------------------------------------- */
+/* Permission bitmask (per container / per process)                          */
+/* ------------------------------------------------------------------------- */
+#define USHIELD_PERM_NONE 0x00000000u
+#define USHIELD_PERM_READ (1u << 0) /* read data / memory */
+#define USHIELD_PERM_WRITE (1u << 1) /* write data / memory */
+#define USHIELD_PERM_EXEC (1u << 2) /* execute */
+#define USHIELD_PERM_FS (1u << 3) /* filesystem beyond the sandbox */
+#define USHIELD_PERM_NET (1u << 4) /* network */
+#define USHIELD_PERM_ENV (1u << 5) /* environment */
+#define USHIELD_PERM_PROC (1u << 6) /* process / signal */
+#define USHIELD_PERM_MGMT (1u << 7) /* reconfiguration of the sandbox itself */
+#define USHIELD_PERM_ALL 0x000000FFu
 
-#define USHIELD_PERM_RW ((uint8_t)(USHIELD_PERM_RO | USHIELD_PERM_WO))
-#define USHIELD_PERM_RX ((uint8_t)(USHIELD_PERM_RO | USHIELD_PERM_XO))
-#define USHIELD_PERM_WX ((uint8_t)(USHIELD_PERM_WO | USHIELD_PERM_XO))
-#define USHIELD_PERM_RWX ((uint8_t)(USHIELD_PERM_RO | USHIELD_PERM_WO | USHIELD_PERM_XO))
-#define USHIELD_PERM_ALL ((uint8_t)0xFFU)
+/* Back-compat aliases (older call sites used RO/WO/XO spelling). */
+#define USHIELD_PERM_RO USHIELD_PERM_READ
+#define USHIELD_PERM_WO USHIELD_PERM_WRITE
+#define USHIELD_PERM_XO USHIELD_PERM_EXEC
+#define USHIELD_PERM_RW (USHIELD_PERM_READ | USHIELD_PERM_WRITE)
+#define USHIELD_PERM_RX (USHIELD_PERM_READ | USHIELD_PERM_EXEC)
+#define USHIELD_PERM_RWX (USHIELD_PERM_READ | USHIELD_PERM_WRITE | USHIELD_PERM_EXEC)
 
-/* Universal Resource Type Classification */
-typedef enum ushield_resource_type {
-    USHIELD_RES_FS = USHIELD_PERM_FS,
-    USHIELD_RES_NET = USHIELD_PERM_NET,
-    USHIELD_RES_ENV = USHIELD_PERM_ENV,
-    USHIELD_RES_PROC = USHIELD_PERM_PROC,
-    USHIELD_RES_MGMT = USHIELD_PERM_MGMT
+/* ------------------------------------------------------------------------- */
+/* Resource classes                                                          */
+/* ------------------------------------------------------------------------- */
+typedef enum ushield_resource {
+    USHIELD_RES_NONE = 0,
+    USHIELD_RES_SYSCALL, /* a syscall number */
+    USHIELD_RES_MEM,     /* an address range / mapping */
+    USHIELD_RES_FD,      /* a file descriptor */
+    USHIELD_RES_FILE,    /* a path */
+    USHIELD_RES_NET,     /* a socket / address */
+    USHIELD_RES_ENV,     /* an environment variable */
+    USHIELD_RES_PROC,    /* a process / signal */
+    USHIELD_RES_MGMT,    /* sandbox control plane */
 } ushield_resource_t;
 
-/* Base Environment Templates */
-typedef enum ushield_base_type {
-    USHIELD_BASE_BARE = 0,        /* Bare environment: isolated proc/dev stubs */
-    USHIELD_BASE_MINIMAL = 1,     /* Minimal environment: glibc + basic dev */
-    USHIELD_BASE_HOST_REFLECT = 2 /* Full host system reflection (Read-Only COW) */
-} ushield_base_type_t;
+/* ------------------------------------------------------------------------- */
+/* Policy actions. These are flags; LOG may be OR-ed onto any action.        */
+/*                                                                           */
+/*   HOOK    - READ-ONLY hook. Calls a Ring 3 handler just to *observe* the   */
+/*             operation; the kernel then continues with its normal behavior. */
+/*   EMULATE - READ-WRITE hook. Calls a Ring 3 handler and *uses its result*: */
+/*             inspect, mutate, and return a synthetic value (a fake kernel   */
+/*             response). The real kernel path is skipped.                    */
+/*                                                                           */
+/* The intended Ring 3 experience is as simple as:                            */
+/*     emulate(SYS_openat, my_open_handler);   // write hook                  */
+/*     hook(SYS_connect, log_connect);          // read hook                  */
+/* ------------------------------------------------------------------------- */
+#define USHIELD_ACTION_NONE 0x00u
+#define USHIELD_ACTION_ALLOW 0x01u   /* let the host kernel handle it */
+#define USHIELD_ACTION_DENY 0x02u    /* block, optionally with override_errno */
+#define USHIELD_ACTION_EMULATE 0x04u /* write hook: synthesize the result */
+#define USHIELD_ACTION_HOOK 0x08u    /* read hook: observe only */
+#define USHIELD_ACTION_LOG 0x80u     /* stream a telemetry event */
 
-/* Delta Operations */
-typedef enum ushield_op_file {
-    USHIELD_FILE_CREATE = 1,      // Create new file
-    USHIELD_FILE_DELETE = 2,      // Delete file
-    USHIELD_FILE_PERMISSIONS = 3, // Change file permissions
-    USHIELD_FILE_MOUNT = 4,       // Mount file
-    USHIELD_FILE_MASK = 5         // Mask file (hide from container / process)
-} ushield_op_file_t;
+/* ------------------------------------------------------------------------- */
+/* Base environment templates                                                */
+/* ------------------------------------------------------------------------- */
+typedef enum ushield_base_template {
+    USHIELD_BASE_BARE = 0,        /* empty root + dev stubs */
+    USHIELD_BASE_MINIMAL = 1,     /* stripped distro base (glibc) */
+    USHIELD_BASE_HOST_REFLECT = 2 /* read-only copy-on-write view of the host */
+} ushield_base_t;
 
-typedef enum ushield_op_net {
-    USHIELD_NET_CREATE = 1, // Create new net
-    USHIELD_NET_DELETE = 2, // Delete net
-    USHIELD_NET_BRIDGE = 3, // Bridge net to host
-} ushield_op_net_t;
+/* ------------------------------------------------------------------------- */
+/* Delta layer operations (stacked, non-destructive)                         */
+/* ------------------------------------------------------------------------- */
+typedef enum ushield_mount_op {
+    USHIELD_MOUNT_BIND_RO = 1,
+    USHIELD_MOUNT_BIND_RW = 2,
+    USHIELD_MOUNT_TMPFS = 3,
+    USHIELD_MOUNT_MASK = 4, /* hide a path from the target */
+} ushield_mount_op_t;
 
-typedef enum ushield_op_env {
-    USHIELD_ENV_SET = 1,      // Set variable
-    USHIELD_ENV_UNSET = 2,    // Strip variable
-    USHIELD_ENV_MIRROR = 3,   // Mirror variable from host (stays updated)
-    USHIELD_ENV_UNMIRROR = 4, // Un-mirror variable from host
-} ushield_op_env_t;
+typedef enum ushield_env_op {
+    USHIELD_ENV_SET = 1,
+    USHIELD_ENV_UNSET = 2,
+    USHIELD_ENV_MIRROR = 3,
+    USHIELD_ENV_UNMIRROR = 4,
+} ushield_env_op_t;
 
-/* Generic Stackable Edit Delta Layer Header */
+typedef struct ushield_mount {
+    uint32_t op; /* ushield_mount_op_t */
+    char source_path[USHIELD_MAX_PATH];
+    char target_path[USHIELD_MAX_PATH];
+} ushield_mount_t;
+
+typedef struct ushield_env {
+    uint32_t op; /* ushield_env_op_t */
+    char key[USHIELD_NAME_MAX];
+    char value[USHIELD_MAX_PATH];
+} ushield_env_t;
+
 typedef struct ushield_delta_layer {
-    /* Resource + Operation */
-    ushield_resource_t resource;
-    uint8_t op;
-
-    /* Data */
-    uint8_t data[USHIELD_MAX_PATH];
+    uint32_t layer_id; /* filled by the kernel on PUSH_DELTA */
+    uint32_t mount_count;
+    uint32_t env_count;
+    uint32_t reserved;
+    ushield_mount_t mounts[USHIELD_MAX_MOUNTS];
+    ushield_env_t envs[USHIELD_MAX_ENVS];
 } ushield_delta_layer_t;
 
-/* Ushield Execution */
-typedef struct ushield_cpu_regs {
-#if defined(__x86_64__)
-    uint64_t rax, rbx, rcx, rdx;
-    uint64_t rsi, rdi, rbp, rsp;
-    uint64_t r8, r9, r10, r11;
-    uint64_t r12, r13, r14, r15;
-    uint64_t rip, rflags;
-#elif defined(__aarch64__)
-    uint64_t x[31];
-    uint64_t sp, pc, pstate;
-// TODO: for later: different architectures?
-#endif
-} ushield_cpu_regs_t;
-
-typedef int ushield_rule_handler_ret;
-typedef struct ushield_rule_ctx {
-    ushield_resource_t resource;  // Requested Resource Type
-    ushield_cpu_regs_t registers; // Complete CPU Register Snapshot
-
-    uint32_t cid; // Container ID / Index
-    uint32_t pid; // Process ID in Container / Index
-} ushield_rule_ctx_t;
-typedef ushield_rule_handler_ret (*ushield_rule_handler_fn)(const ushield_rule_ctx_t *ctx);
-
+/* ------------------------------------------------------------------------- */
+/* Policy rule (data-only: no function pointers ever cross this boundary)    */
+/* ------------------------------------------------------------------------- */
 typedef struct ushield_rule {
-    ushield_resource_t resource;
-    ushield_rule_handler_fn handler_fn;
+    uint32_t resource; /* ushield_resource_t */
+    uint32_t action;   /* USHIELD_ACTION_* */
+    uint64_t match_id; /* syscall nr / fd / inode; 0 == any */
+    char match_path[USHIELD_MAX_PATH]; /* optional path match; "" == any */
+    int32_t override_errno;            /* DENY/EMULATE: errno to return (<0) */
+    int32_t reserved_align;
+    int64_t custom_ret; /* EMULATE: return value */
+    uint32_t flags;     /* reserved, must be 0 */
 } ushield_rule_t;
 
-#define ushield_buffer char[USHIELD_MAX_PATH] // Just a buffer.
+/* ------------------------------------------------------------------------- */
+/* Per-binary target registration                                            */
+/* ------------------------------------------------------------------------- */
+typedef struct ushield_target_config {
+    char binary_path[USHIELD_MAX_PATH]; /* absolute, NUL-terminated */
+    uint32_t base_template;             /* ushield_base_t */
+    uint32_t default_perm_mask;         /* USHIELD_PERM_* */
+} ushield_target_config_t;
 
-typedef struct ushield_exec_info {
-    _Bool active;      /* Currently running? */
-    uint64_t start_ns; /* Timestamp of registration */
-    uint64_t stop_ns;  /* Timestamp of latest stop */
-    uint64_t end_ns;   /* Timestamp of unregistration */
-} ushield_exec_info_t;
+/* ------------------------------------------------------------------------- */
+/* Live resource hot-patch                                                   */
+/* ------------------------------------------------------------------------- */
+typedef struct ushield_resource_patch {
+    char binary_path[USHIELD_MAX_PATH];
+    uint32_t resource_type; /* ushield_resource_t */
+    uint32_t action;        /* USHIELD_ACTION_* */
+    uint64_t resource_id;   /* syscall nr / fd / inode; 0 == any */
+    char resource_name[USHIELD_MAX_PATH];
+    int32_t override_errno;
+    int32_t reserved_align;
+    int64_t custom_ret;
+} ushield_resource_patch_t;
 
-// TODO: these structs are bloated. Optimize later.
-typedef struct ushield_process {
-    uint8_t permissions;                       // Permissions. Check out USHIELD_PERM_*.
-    uint32_t id;                               // ID inside Container / Index - not PID!
-    pid_t pid;                                 // PID.
-    pid_t owner;                               // Owner's PID (whoever started this).
-    ushield_exec_info_t info;                  // Activity.
-    uint32_t rules_count;                      // Currently active.
-    char binary_path[USHIELD_MAX_PATH];        // Path to binary on host (at the moment of spawn).
-    pid_t children_pids[USHIELD_MAX_CHILDREN]; // PIDs of all children / forks.
-    ushield_rule_t *rules[USHIELD_MAX_RULES];  // Rules.
-} ushield_process_t;
+/* ------------------------------------------------------------------------- */
+/* Container / process identity carried by lifecycle ioctls                  */
+/* ------------------------------------------------------------------------- */
+typedef struct ushield_target {
+    uint32_t cid; /* container index */
+    uint32_t pid; /* process index within the container */
+} ushield_target_t;
 
-typedef struct ushield_container {
-    uint8_t permissions;      // Permissions. Check out USHIELD_PERM_*.
-    uint32_t id;              // Container ID / Index.
-    uint32_t base;            // Base Container.
-    ushield_exec_info_t info; // Activity.
-    uint32_t processes_count; // Currently registered processes.
-    uint32_t rules_count;     // Currently active / applied rules.
-    pid_t owner;              // Owner's PID (whoever created this).
-    ushield_delta_layer_t delta_layers[USHIELD_MAX_DELTA_LAYERS]; // Delta layers.
-    ushield_process_t *processes[USHIELD_MAX_CHILDREN];           // All current processes sealed.
-    ushield_rule_t *rules[USHIELD_MAX_RULES];                     // Rules.
-} ushield_container_t;
+typedef struct ushield_container_spec {
+    uint32_t permissions;   /* USHIELD_PERM_* for the whole container */
+    uint32_t base_template; /* ushield_base_t */
+} ushield_container_spec_t;
 
-/* Telemetry Ring Buffer Definitions */
-#define USHIELD_RING_CAPACITY 1024
+/* ------------------------------------------------------------------------- */
+/* Telemetry event stream                                                    */
+/* ------------------------------------------------------------------------- */
 #define USHIELD_EVENT_MESSAGE_SIZE 256
+#define USHIELD_RING_CAPACITY 1024
 
 typedef enum ushield_event_type {
-    USHIELD_EVENT_CONTAINER_CREATE = 0,
-    USHIELD_EVENT_CONTAINER_START = 1,
-    USHIELD_EVENT_CONTAINER_PAUSE = 2,
-    USHIELD_EVENT_CONTAINER_STOP = 3,
-    USHIELD_EVENT_CONTAINER_DELETE = 4,
-    USHIELD_EVENT_CONTAINER_DUMP = 5,
-    USHIELD_EVENT_CONTAINER_CONFIGURE = 6,   // Set *all* rules to provided ushield_rule_t[]
-    USHIELD_EVENT_CONTAINER_RULE_ADD = 7,    // Add *one* rule at index *i*
-    USHIELD_EVENT_CONTAINER_RULE_DELETE = 8, // Delete *one* rule at index *i*
-    USHIELD_EVENT_CONTAINER_RULE_SET = 9,    // Set *one* rule at index *i* to new ushield_rule_t
-    USHIELD_EVENT_CONTAINER_READ = 10,
-    USHIELD_EVENT_CONTAINER_WRITE = 11,
-    USHIELD_EVENT_CONTAINER_EXECUTE = 12,
+    USHIELD_EVENT_NONE = 0,
 
-    USHIELD_EVENT_PROCESS_CREATE = 20,
-    USHIELD_EVENT_PROCESS_START = 21,
-    USHIELD_EVENT_PROCESS_PAUSE = 22,
-    USHIELD_EVENT_PROCESS_STOP = 23,
-    USHIELD_EVENT_PROCESS_DUMP = 24,
-    USHIELD_EVENT_PROCESS_CONFIGURE = 25,
+    USHIELD_EVENT_CONTAINER_CREATE = 10,
+    USHIELD_EVENT_CONTAINER_START = 11,
+    USHIELD_EVENT_CONTAINER_PAUSE = 12,
+    USHIELD_EVENT_CONTAINER_STOP = 13,
+    USHIELD_EVENT_CONTAINER_DELETE = 14,
+    USHIELD_EVENT_CONTAINER_DUMP = 15,
+    USHIELD_EVENT_CONTAINER_CONFIGURE = 16,
+    USHIELD_EVENT_CONTAINER_READ = 17,
+    USHIELD_EVENT_CONTAINER_WRITE = 18,
+    USHIELD_EVENT_CONTAINER_EXECUTE = 19,
 
-    USHIELD_EVENT_MASTER_REGISTER = 31,
-    USHIELD_EVENT_MASTER_UNREGISTER = 32,
+    USHIELD_EVENT_PROCESS_CREATE = 30,
+    USHIELD_EVENT_PROCESS_START = 31,
+    USHIELD_EVENT_PROCESS_PAUSE = 32,
+    USHIELD_EVENT_PROCESS_STOP = 33,
+    USHIELD_EVENT_PROCESS_DUMP = 34,
+    USHIELD_EVENT_PROCESS_CONFIGURE = 35,
+    USHIELD_EVENT_PROCESS_SEAL = 36,
 
-    USHIELD_EVENT_REQ_PING = 51,
-    USHIELD_EVENT_REQ_VERSION = 52,
-    USHIELD_EVENT_REQ_OPEN_DEVICE = 53,  // For logging: opened device
-    USHIELD_EVENT_REQ_CLOSE_DEVICE = 54, // For logging: closed device
-    USHIELD_EVENT_REQ_INITIALIZE = 55,   // For logging: module initialized
-    USHIELD_EVENT_REQ_UNINITIALIZE = 56, // For logging: module uninitialized
+    USHIELD_EVENT_MASTER_REGISTER = 50,
+    USHIELD_EVENT_MASTER_UNREGISTER = 51,
 
-    USHIELD_EVENT_ATTENTION = 99, // Illegal action!
+    USHIELD_EVENT_REQ_PING = 70,
+    USHIELD_EVENT_REQ_VERSION = 71,
+    USHIELD_EVENT_REQ_OPEN_DEVICE = 72,
+    USHIELD_EVENT_REQ_CLOSE_DEVICE = 73,
+    USHIELD_EVENT_REQ_INITIALIZE = 74,
+    USHIELD_EVENT_REQ_UNINITIALIZE = 75,
+
+    USHIELD_EVENT_ATTENTION = 90, /* policy violation / denied attempt */
 } ushield_event_type_t;
 
 #define USEC_(name) USHIELD_EVENT_CONTAINER_##name
@@ -196,16 +250,19 @@ typedef enum ushield_event_type {
 
 struct ushield_event {
     uint64_t timestamp_ns;
-    ushield_event_type_t event_type;
-
-    uint32_t cid; // Container ID (ushield_container.id). Only set if container-related event.
-    uint32_t pid; // Process-Container ID (ushield_process.id). Only set if process-related event.
-    pid_t actor_pid; // Process (on host) who interacted. Only set if config-related event.
-    uid_t actor_uid; // Process (on host) privileges. Only set if config-related event.
-
+    uint32_t event_type; /* ushield_event_type_t */
+    uint32_t cid;        /* container index, 0 if n/a */
+    uint32_t pid;        /* process index, 0 if n/a */
+    int32_t actor_pid;   /* host pid that triggered a control event */
+    uint32_t actor_uid;  /* uid of that actor */
+    uint32_t syscall_nr; /* syscall number if relevant, 0 otherwise */
+    uint32_t action;     /* USHIELD_ACTION_* taken, 0 if n/a */
+    int32_t result;      /* synthetic return / errno, 0 if n/a */
     char message[USHIELD_EVENT_MESSAGE_SIZE];
 };
 
+/* Single-producer / single-consumer lock-free ring. Producers bump head,
+ * consumers bump tail; both indices are free-running (masked by capacity). */
 struct ushield_ring_buffer {
     uint32_t head;
     uint32_t tail;
@@ -214,52 +271,33 @@ struct ushield_ring_buffer {
     struct ushield_event events[USHIELD_RING_CAPACITY];
 };
 
-struct ushield_target {
-    uint32_t cid;
-    uint32_t pid;
-};
+/* ------------------------------------------------------------------------- */
+/* ioctl command set                                                         */
+/* ------------------------------------------------------------------------- */
+#define USHIELD_IOC_PING _IO(USHIELD_IOC_MAGIC, 0)
+#define USHIELD_IOC_GET_VERSION _IOR(USHIELD_IOC_MAGIC, 1, uint32_t)
 
-/* IOCTL Command Definitions */
-#define USHIELD_IOC_CONTAINER_CREATE = _IOW(USIM, USEC_(CREATE), ushield_container_t)
-#define USHIELD_IOC_CONTAINER_START = _IOW(USIM, USEC_(START), uint32_t)
-#define USHIELD_IOC_CONTAINER_PAUSE = _IOW(USIM, USEC_(PAUSE), uint32_t)
-#define USHIELD_IOC_CONTAINER_STOP = _IOW(USIM, USEC_(STOP), uint32_t)
-#define USHIELD_IOC_CONTAINER_DELETE = _IOW(USIM, USEC_(DELETE), uint32_t)
-#define USHIELD_IOC_CONTAINER_DUMP = _IOW(USIM, USEC_(DUMP), uint32_t)
-#define USHIELD_IOC_CONTAINER_CONFIGURE = _IOW(USIM, USEC_(CONFIGURE), ushield_rule_t[])
-#define USHIELD_IOC_CONTAINER_RULE_ADD                                                             \
-    = _IOW(USIM, USEC_(RULE_ADD),                                                                  \
-           ushield_buffer) // Required: container id (uint32_t) then ushield_rule_t
-#define USHIELD_IOC_CONTAINER_RULE_DELETE = _IOW(USIM, USEC_(RULE_DELETE), uint32_t)
-#define USHIELD_IOC_CONTAINER_RULE_SET                                                             \
-    = _IOW(USIM, USEC_(RULE_SET),                                                                  \
-           ushield_buffer) // Required: container id (uint32_t) then ushield_rule_t
-#define USHIELD_IOC_CONTAINER_READ                                                                 \
-    = _IOW(USIM, USEC_(READ), ushield_buffer) // Required: container id (uint32_t) then
-                                              // ushield_resource_t then ushield_op_* (uint8_t)
-#define USHIELD_IOC_CONTAINER_WRITE                                                                \
-    = _IOW(USIM, USEC_(WRITE), ushield_buffer) // Required: container id (uint32_t) then
-                                               // ushield_resource_t then ushield_op_* (uint8_t)
-                                               // then rest to write
-#define USHIELD_IOC_CONTAINER_EXECUTE                                                              \
-    = _IOW(USIM, USEC_(EXECUTE),                                                                   \
-           ushield_buffer) // Required: container id (uint32_t) then ushield_resource_t then
-                           // ushield_op_* (uint8_t) then rest to execute
+#define USHIELD_IOC_REGISTER_SUPERVISOR _IO(USHIELD_IOC_MAGIC, 2)
+#define USHIELD_IOC_UNREGISTER_SUPERVISOR _IO(USHIELD_IOC_MAGIC, 3)
+#define USHIELD_IOC_SEAL_SELF _IOW(USHIELD_IOC_MAGIC, 4, uint32_t)
 
-#define USHIELD_IOC_PROCESS_CREATE                                                                 \
-    = _IOW(USIM, USEP_(CREATE),                                                                    \
-           ushield_buffer) // Requires ushield_target then ushield_process_creation_t
-#define USHIELD_IOC_PROCESS_START = _IOW(USIM, USEP_(START), ushield_target)
-#define USHIELD_IOC_PROCESS_PAUSE = _IOW(USIM, USEP_(PAUSE), ushield_target)
-#define USHIELD_IOC_PROCESS_STOP = _IOW(USIM, USEP_(STOP), ushield_target)
-#define USHIELD_IOC_PROCESS_DUMP = _IOW(USIM, USEP_(DUMP), ushield_target)
-#define USHIELD_IOC_PROCESS_CONFIGURE                                                              \
-    = _IOW(USIM, USEP_(CONFIGURE), ushield_buffer) // Requires ushield_target then ushield_rule_t[]
+#define USHIELD_IOC_REGISTER_TARGET _IOW(USHIELD_IOC_MAGIC, 5, ushield_target_config_t)
+#define USHIELD_IOC_UNREGISTER_TARGET _IOW(USHIELD_IOC_MAGIC, 6, ushield_target_config_t)
+#define USHIELD_IOC_PAUSE_TARGET _IOW(USHIELD_IOC_MAGIC, 7, uint32_t)
+#define USHIELD_IOC_RESUME_TARGET _IOW(USHIELD_IOC_MAGIC, 8, uint32_t)
+#define USHIELD_IOC_PUSH_DELTA _IOW(USHIELD_IOC_MAGIC, 9, ushield_delta_layer_t)
+#define USHIELD_IOC_PATCH_RESOURCE _IOW(USHIELD_IOC_MAGIC, 10, ushield_resource_patch_t)
 
-#define USHIELD_IOC_MASTER_REGISTER = _IO(USIM, USEM_(REGISTER))
-#define USHIELD_IOC_MASTER_UNREGISTER = _IO(USIM, USEM_(UNREGISTER))
+#define USHIELD_IOC_CONTAINER_CREATE _IOW(USHIELD_IOC_MAGIC, 16, ushield_container_spec_t)
+#define USHIELD_IOC_CONTAINER_START _IOW(USHIELD_IOC_MAGIC, 17, uint32_t)
+#define USHIELD_IOC_CONTAINER_PAUSE _IOW(USHIELD_IOC_MAGIC, 18, uint32_t)
+#define USHIELD_IOC_CONTAINER_STOP _IOW(USHIELD_IOC_MAGIC, 19, uint32_t)
+#define USHIELD_IOC_CONTAINER_DELETE _IOW(USHIELD_IOC_MAGIC, 20, uint32_t)
 
-#define USHIELD_IOC_REQ_PING = _IO(USIM, USER_(PING))
-#define USHIELD_IOC_REQ_VERSION = _IOW(USIM, USER_(VERSION), uint32_t)
+#define USHIELD_IOC_PROCESS_CREATE _IOW(USHIELD_IOC_MAGIC, 32, ushield_target_t)
+#define USHIELD_IOC_PROCESS_START _IOW(USHIELD_IOC_MAGIC, 33, ushield_target_t)
+#define USHIELD_IOC_PROCESS_PAUSE _IOW(USHIELD_IOC_MAGIC, 34, ushield_target_t)
+#define USHIELD_IOC_PROCESS_STOP _IOW(USHIELD_IOC_MAGIC, 35, ushield_target_t)
+#define USHIELD_IOC_PROCESS_CONFIGURE _IOW(USHIELD_IOC_MAGIC, 36, ushield_target_t)
 
-#endif // USHIELD_UAPI_H
+#endif /* USHIELD_UAPI_H */

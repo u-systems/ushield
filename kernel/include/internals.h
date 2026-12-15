@@ -2,18 +2,80 @@
 #define USHIELD_INTERNALS_H
 
 #include "../../include/ushield_uapi.h"
+
 #include <linux/cred.h>
+#include <linux/errno.h>
+#include <linux/pid.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
 #include <linux/types.h>
 
+/* ------------------------------------------------------------------------- */
+/* Internal kernel-side object model.                                        */
+/*                                                                           */
+/* These structs hold kernel pointers and are therefore NOT part of the UAPI; */
+/* the ioctl layer copies scalar data out of the shared structs and into      */
+/* these. Keep them small where they live in a global array.                  */
+/* ------------------------------------------------------------------------- */
+
+typedef struct ushield_exec_info {
+    uint32_t active;    /* currently running? */
+    uint32_t reserved;
+    uint64_t created_ns;
+    uint64_t start_ns;
+    uint64_t stop_ns;
+} ushield_exec_info_t;
+
+typedef struct ushield_process {
+    uint32_t permissions; /* USHIELD_PERM_* */
+    uint32_t id;          /* index inside the container (not a host pid) */
+    int32_t pid;          /* host pid */
+    int32_t owner;        /* host pid of whoever sealed it */
+    uint32_t rules_count;
+    uint32_t children_count;
+    char binary_path[USHIELD_MAX_PATH];
+    ushield_exec_info_t info;
+    int32_t children_pids[USHIELD_MAX_CHILDREN];
+    ushield_rule_t *rules[USHIELD_MAX_RULES];
+} ushield_process_t;
+
+typedef struct ushield_container {
+    uint32_t permissions; /* USHIELD_PERM_* */
+    uint32_t id;
+    uint32_t base; /* ushield_base_t */
+    uint32_t processes_count;
+    uint32_t rules_count;
+    uint32_t delta_layer_count;
+    int32_t owner;
+    ushield_exec_info_t info;
+    ushield_delta_layer_t *delta_layers[USHIELD_MAX_DELTA_LAYERS];
+    ushield_rule_t *rules[USHIELD_MAX_RULES];
+    ushield_process_t *processes[USHIELD_MAX_CHILDREN];
+} ushield_container_t;
+
+/* A per-binary execution rule, registered by the supervisor. When a binary
+ * matching `binary_path` starts, it is sealed under these policy layers. */
+struct ushield_target_rule {
+    uint32_t active;
+    uint32_t base_template;     /* ushield_base_t */
+    uint32_t default_perm_mask; /* USHIELD_PERM_* */
+    int32_t creator_pid;
+    char binary_path[USHIELD_MAX_PATH];
+    uint32_t layer_count;
+    ushield_delta_layer_t *layers[USHIELD_MAX_DELTA_LAYERS];
+    uint32_t patch_count;
+    ushield_resource_patch_t *patches[USHIELD_MAX_RESOURCE_PATCHES];
+};
+
 struct ushield_registry {
-    pid_t master_daemon_pid;
     spinlock_t lock;
+    pid_t master_daemon_pid;
     uint32_t containers_count;
     ushield_container_t *containers[USHIELD_MAX_CONTAINERS];
+    uint32_t rule_count;
+    struct ushield_target_rule *target_rules[USHIELD_MAX_TARGET_RULES];
 };
 
 extern struct ushield_ring_buffer *ring_buf;
@@ -22,142 +84,131 @@ extern struct ushield_registry registry;
 #define cp current->pid
 #define master registry.master_daemon_pid
 
-static inline const char *__event_to_string(ushield_event_type_t event) {
-    const char *action = "???";
+/* ------------------------------------------------------------------------- */
+/* Small string helpers for telemetry messages                               */
+/* ------------------------------------------------------------------------- */
+static inline const char *ushield_event_name(ushield_event_type_t event) {
     switch (event) {
     case USEC_(CREATE):
-    case USEP_(CREATE):
-        action = "create";
-        break;
-
+        return "container.create";
     case USEC_(START):
-    case USEP_(START):
-        action = "start";
-        break;
-
+        return "container.start";
     case USEC_(PAUSE):
-    case USEP_(PAUSE):
-        action = "pause";
-        break;
-
+        return "container.pause";
     case USEC_(STOP):
-    case USEP_(STOP):
-        action = "stop";
-        break;
-
+        return "container.stop";
     case USEC_(DELETE):
-        action = "delete";
-        break;
-
+        return "container.delete";
     case USEC_(DUMP):
-    case USEP_(DUMP):
-        action = "dump";
-        break;
-
+        return "container.dump";
     case USEC_(CONFIGURE):
-    case USEP_(CONFIGURE):
-        action = "configure";
-        break;
-
+        return "container.configure";
     case USEC_(READ):
-        action = "read";
-        break;
-
+        return "container.read";
     case USEC_(WRITE):
-        action = "write";
-        break;
-
+        return "container.write";
     case USEC_(EXECUTE):
-        action = "execute";
-        break;
-
+        return "container.execute";
+    case USEP_(CREATE):
+        return "process.create";
+    case USEP_(START):
+        return "process.start";
+    case USEP_(PAUSE):
+        return "process.pause";
+    case USEP_(STOP):
+        return "process.stop";
+    case USEP_(DUMP):
+        return "process.dump";
+    case USEP_(CONFIGURE):
+        return "process.configure";
+    case USEP_(SEAL):
+        return "process.seal";
     default:
-        break;
+        return "event";
     }
-    return action;
 }
 
-static inline const char *__resource_to_string(ushield_resource_t resource) {
-    const char *rsrc = "???";
+static inline const char *ushield_resource_name(ushield_resource_t resource) {
     switch (resource) {
-    case USHIELD_RES_FS:
-        rsrc = "filesystem";
-        break;
+    case USHIELD_RES_SYSCALL:
+        return "syscall";
+    case USHIELD_RES_MEM:
+        return "memory";
+    case USHIELD_RES_FD:
+        return "fd";
+    case USHIELD_RES_FILE:
+        return "file";
     case USHIELD_RES_NET:
-        rsrc = "network";
-        break;
+        return "network";
     case USHIELD_RES_ENV:
-        rsrc = "environment";
-        break;
+        return "environment";
     case USHIELD_RES_PROC:
-        rsrc = "process";
-        break;
+        return "process";
     case USHIELD_RES_MGMT:
-        rsrc = "management";
-        break;
+        return "management";
+    default:
+        return "resource";
     }
-    return rsrc;
 }
 
-/* Adds new rule by inserting rule into array (moves all elements at index to +1). For performance:
- * if the target rule is already set to 0, we just overwrite it. __configure_rule_del
- * sets elements to 0 instead of actually removing them for performance. So if you delete a rule,
- * make sure to add at the same index if possible! */
-static inline int __configure_rule_add(uint32_t rule_id, uint32_t *rules_count,
-                                       ushield_rule_t *rules[], ushield_rule_t *rule) {
+/*
+ * Rule storage helpers.
+ *
+ * For performance, rules follow an insert/erase model where delete merely
+ * nulls an entry (so a later insert can reuse the slot without shifting). The
+ * caller is responsible for holding nothing, the helpers take registry.lock.
+ */
+static inline int ushield_rule_add(uint32_t rule_id, uint32_t *rules_count, ushield_rule_t *rules[],
+                                   ushield_rule_t *rule) {
     unsigned long flags;
     int status = 0;
+
     spin_lock_irqsave(&registry.lock, flags);
 
     if (rule_id > *rules_count) {
         status = -ESRCH;
-        goto end;
+        goto out;
     }
-
     if (*rules_count >= USHIELD_MAX_RULES) {
         status = -ENOMEM;
-        goto end;
+        goto out;
     }
 
-    // Fast path - for whatever reason rule is empty
     if (!rules[rule_id]) {
-        // TODO: maybe we should validate the rule first; this is user input!
         rules[rule_id] = rule;
-        goto end;
+        if (*rules_count <= rule_id)
+            *rules_count = rule_id + 1;
+        goto out;
     }
 
-    // Make space for rule and insert!
-    for (size_t i = *rules_count; i > rule_id; i--) {
+    for (uint32_t i = *rules_count; i > rule_id; i--)
         rules[i] = rules[i - 1];
-    }
 
     rules[rule_id] = rule;
     (*rules_count)++;
 
-end:
+out:
     spin_unlock_irqrestore(&registry.lock, flags);
     return status;
 }
 
-/* For performance: it does NOT delete the object and move all elements back by one. It just sets it
- * to 0. */
-static inline int __configure_rule_del(uint32_t rule_id, uint32_t *rules_count,
-                                       ushield_rule_t *rules[]) {
-    int status = 0;
+static inline int ushield_rule_del(uint32_t rule_id, uint32_t *rules_count, ushield_rule_t *rules[]) {
     unsigned long flags;
+    int status = 0;
+
     spin_lock_irqsave(&registry.lock, flags);
 
     if (!rules_count || !*rules_count || rule_id >= *rules_count) {
         status = -ESRCH;
-        goto end;
+        goto out;
     }
 
-    // For performance: just set to 0. Can be overwritten later.
-    rules[rule_id] = 0;
+    kfree(rules[rule_id]);
+    rules[rule_id] = NULL;
 
-end:
+out:
     spin_unlock_irqrestore(&registry.lock, flags);
     return status;
 }
 
-#endif // USHIELD_INTERNALS_H
+#endif /* USHIELD_INTERNALS_H */

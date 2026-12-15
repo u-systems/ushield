@@ -1,0 +1,47 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="512" viewBox="0 0 1200 512" role="img" aria-label="uShield build, load, smoke test and unload session">
+  <defs>
+    <clipPath id="card"><rect x="24" y="24" width="1152" height="464" rx="16"/></clipPath>
+    <radialGradient id="glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#ff5a1f" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#ff5a1f" stop-opacity="0"/>
+    </radialGradient>
+    <style>
+      .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace; }
+      .ui { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+      .cmd { fill: #e6edf3; font-size: 15px; }
+      .out { fill: #7d8590; font-size: 15px; }
+      .hot { fill: #ff5a1f; font-size: 15px; }
+      .pr { fill: #ff5a1f; font-size: 15px; font-weight: 700; }
+    </style>
+  </defs>
+
+  <rect x="24" y="30" width="1152" height="464" rx="16" fill="#000000" opacity="0.30"/>
+  <rect x="24" y="24" width="1152" height="464" rx="16" fill="#0c0e13" stroke="#1e2431" stroke-width="1.5"/>
+  <g clip-path="url(#card)">
+    <circle cx="150" cy="96" r="230" fill="url(#glow)"/>
+    <text x="1090" y="470" class="ui" font-size="230" font-weight="700" fill="#ff5a1f" opacity="0.05" text-anchor="end">µ</text>
+    <rect x="24" y="24" width="1152" height="44" fill="#10131a"/>
+    <line x1="24" y1="68" x2="1176" y2="68" stroke="#1e2431" stroke-width="1.5"/>
+    <circle cx="52" cy="46" r="6" fill="#ff5a1f"/>
+    <circle cx="72" cy="46" r="6" fill="#3a3f4b"/>
+    <circle cx="92" cy="46" r="6" fill="#3a3f4b"/>
+    <text x="600" y="50" text-anchor="middle" class="mono" fill="#4b5261" font-size="12">~/ushield</text>
+  </g>
+
+  <text x="52" y="112" class="mono"><tspan class="pr">$</tspan><tspan class="cmd"> make</tspan></text>
+  <text x="52" y="140" class="mono out">  cc  daemon/ushieldd</text>
+  <text x="52" y="166" class="mono out">  LD [M]  kernel/ushield.ko</text>
+
+  <text x="52" y="208" class="mono"><tspan class="pr">$</tspan><tspan class="cmd"> sudo insmod kernel/ushield.ko</tspan></text>
+  <text x="52" y="236" class="mono hot">  [uShield] /dev/ushield ready (major 244, minor 0)</text>
+
+  <text x="52" y="278" class="mono"><tspan class="pr">$</tspan><tspan class="cmd"> sudo tests/run_smoke.sh</tspan></text>
+  <text x="52" y="306" class="mono out">  PING · GET_VERSION · mmap ring</text>
+  <text x="52" y="332" class="mono out">  REGISTER_TARGET · PUSH_DELTA · PATCH_RESOURCE</text>
+  <text x="52" y="358" class="mono"><tspan class="out">  telemetry  </tspan><tspan class="hot">7 events</tspan></text>
+  <text x="52" y="384" class="mono"><tspan class="out">  result: </tspan><tspan class="hot">PASSED</tspan></text>
+
+  <text x="52" y="426" class="mono"><tspan class="pr">$</tspan><tspan class="cmd"> sudo rmmod ushield</tspan></text>
+  <text x="52" y="454" class="mono out">  [uShield] unloaded cleanly</text>
+  <text x="52" y="482" class="mono"><tspan class="pr">$</tspan><tspan class="cmd"> </tspan><tspan fill="#ff5a1f">▉</tspan></text>
+</svg>

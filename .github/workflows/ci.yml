@@ -1,0 +1,32 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain + matching kernel headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential dwarves "linux-headers-$(uname -r)"
+
+      - name: Build daemon, module and tests
+        run: make all
+
+      - name: Runtime smoke test (best effort)
+        continue-on-error: true
+        run: sudo ./tests/run_smoke.sh
