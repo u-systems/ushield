@@ -2,6 +2,7 @@
 #define USHIELD_INTERNALS_H
 
 #include "../../include/ushield_uapi.h"
+#include "privilege.h"
 
 #include <linux/cred.h>
 #include <linux/errno.h>
@@ -15,13 +16,13 @@
 /* ------------------------------------------------------------------------- */
 /* Internal kernel-side object model.                                        */
 /*                                                                           */
-/* These structs hold kernel pointers and are therefore NOT part of the UAPI; */
-/* the ioctl layer copies scalar data out of the shared structs and into      */
-/* these. Keep them small where they live in a global array.                  */
+/* These structs hold kernel pointers and are therefore NOT part of the UAPI. */
+/* Every privileged object carries an `authz` ACL set; the privilege          */
+/* framework (privilege.c) is the only code that reads it to decide access.   */
 /* ------------------------------------------------------------------------- */
 
 typedef struct ushield_exec_info {
-    uint32_t active;    /* currently running? */
+    uint32_t active; /* currently running? */
     uint32_t reserved;
     uint64_t created_ns;
     uint64_t start_ns;
@@ -29,10 +30,9 @@ typedef struct ushield_exec_info {
 } ushield_exec_info_t;
 
 typedef struct ushield_process {
-    uint32_t permissions; /* USHIELD_PERM_* */
-    uint32_t id;          /* index inside the container (not a host pid) */
-    int32_t pid;          /* host pid */
-    int32_t owner;        /* host pid of whoever sealed it */
+    ushield_acl_set_t authz;
+    uint32_t id; /* index inside the container (not a host pid) */
+    int32_t pid; /* host pid */
     uint32_t rules_count;
     uint32_t children_count;
     char binary_path[USHIELD_MAX_PATH];
@@ -42,13 +42,12 @@ typedef struct ushield_process {
 } ushield_process_t;
 
 typedef struct ushield_container {
-    uint32_t permissions; /* USHIELD_PERM_* */
+    ushield_acl_set_t authz;
     uint32_t id;
     uint32_t base; /* ushield_base_t */
     uint32_t processes_count;
     uint32_t rules_count;
     uint32_t delta_layer_count;
-    int32_t owner;
     ushield_exec_info_t info;
     ushield_delta_layer_t *delta_layers[USHIELD_MAX_DELTA_LAYERS];
     ushield_rule_t *rules[USHIELD_MAX_RULES];
@@ -71,7 +70,13 @@ struct ushield_target_rule {
 
 struct ushield_registry {
     spinlock_t lock;
-    pid_t master_daemon_pid;
+    ushield_principal_t supervisor; /* PID principal (pid + start), or ANY if none */
+    ushield_policy_t policy;
+    ushield_acl_set_t supervisor_acl; /* owner is root; gates password changes */
+    uint8_t supervisor_salt[16];
+    uint8_t supervisor_hash[32];
+    uint32_t supervisor_iterations;
+    bool supervisor_password_set;
     uint32_t containers_count;
     ushield_container_t *containers[USHIELD_MAX_CONTAINERS];
     uint32_t rule_count;
@@ -82,7 +87,24 @@ extern struct ushield_ring_buffer *ring_buf;
 extern struct ushield_registry registry;
 
 #define cp current->pid
-#define master registry.master_daemon_pid
+
+/*
+ * Supervisor and creation checks live here (inline) because they need the
+ * registry. Security: both resolve the current task only, so they cannot be
+ * used to authorize a caller-supplied principal.
+ */
+static inline bool ushield_is_supervisor_current(void) {
+    if (registry.supervisor.kind != USHIELD_PRINCIPAL_PID)
+        return false;
+    ushield_principal_t me = ushield_principal_current_task();
+    return ushield_principal_eq(&registry.supervisor, &me);
+}
+
+static inline int ushield_authorize_create(uint32_t create_class) {
+    if (ushield_is_supervisor_current())
+        return 0;
+    return ushield_policy_allows(create_class) ? 0 : -EPERM;
+}
 
 /* ------------------------------------------------------------------------- */
 /* Small string helpers for telemetry messages                               */
@@ -151,13 +173,12 @@ static inline const char *ushield_resource_name(ushield_resource_t resource) {
     }
 }
 
-/*
- * Rule storage helpers.
- *
- * For performance, rules follow an insert/erase model where delete merely
- * nulls an entry (so a later insert can reuse the slot without shifting). The
- * caller is responsible for holding nothing, the helpers take registry.lock.
- */
+/* ------------------------------------------------------------------------- */
+/* Rule storage helpers                                                      */
+/*                                                                           */
+/* Delete nulls a slot (so a later insert reuses it without shifting); the     */
+/* caller holds nothing, these take registry.lock.                            */
+/* ------------------------------------------------------------------------- */
 static inline int ushield_rule_add(uint32_t rule_id, uint32_t *rules_count, ushield_rule_t *rules[],
                                    ushield_rule_t *rule) {
     unsigned long flags;

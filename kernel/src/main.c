@@ -18,12 +18,13 @@
 #include "../include/container.h"
 #include "../include/event.h"
 #include "../include/internals.h"
+#include "../include/privilege.h"
 #include "../include/process.h"
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("tralsesec");
 MODULE_DESCRIPTION("uShield Ring 0 sandbox & telemetry module");
-MODULE_VERSION("0.1.0");
+MODULE_VERSION("0.2.0");
 
 /* Shared symbols, defined once here and referenced by the other TUs. */
 struct ushield_registry registry;
@@ -49,11 +50,21 @@ static int target_rule_find_locked(const char *binary_path) {
     return -ENOENT;
 }
 
+/*
+ * Register (or update) a per-binary target rule.
+ * Security: gated by the supervisor's CREATE_TARGET policy.
+ */
 static int target_rule_register(const ushield_target_config_t *cfg) {
     unsigned long flags;
     struct ushield_target_rule *rule;
     int idx;
     int status = 0;
+
+    status = ushield_authorize_create(USHIELD_CREATE_TARGET);
+    if (status < 0) {
+        ushield_produce_event_alarm_permd(0, 0, "target register by pid %d\n", cp);
+        return status;
+    }
 
     spin_lock_irqsave(&registry.lock, flags);
 
@@ -82,15 +93,22 @@ out:
     spin_unlock_irqrestore(&registry.lock, flags);
 
     if (status == 0)
-        ushield_produce_event_master(USEP_(SEAL), "target '%s' registered (perms 0x%02x)\n",
-                                     cfg->binary_path, cfg->default_perm_mask);
+        ushield_produce_event_sys(USEP_(SEAL), "target '%s' registered (base_mask 0x%04x)\n",
+                                  cfg->binary_path, cfg->default_perm_mask);
     return status;
 }
 
+/*
+ * Remove a per-binary target rule.
+ * Security: supervisor only (global configuration).
+ */
 static int target_rule_unregister(const ushield_target_config_t *cfg) {
     unsigned long flags;
     int idx;
     int status = -ENOENT;
+
+    if (!ushield_is_supervisor_current())
+        return -EPERM;
 
     spin_lock_irqsave(&registry.lock, flags);
 
@@ -114,16 +132,20 @@ static int target_rule_unregister(const ushield_target_config_t *cfg) {
     spin_unlock_irqrestore(&registry.lock, flags);
 
     if (status == 0)
-        ushield_produce_event_master(USEP_(STOP), "target '%s' unregistered\n", cfg->binary_path);
+        ushield_produce_event_sys(USEP_(STOP), "target '%s' unregistered\n", cfg->binary_path);
     return status;
 }
 
-/* Attach a delta layer to the most recently registered active target. The ABI
- * has no path on the layer yet, so this is a placeholder until DELTA grows a
- * target selector. */
+/*
+ * Attach a delta layer to the most recently registered target.
+ * Security: supervisor only. TODO: give DELTA a target selector.
+ */
 static int target_rule_push_delta(const ushield_delta_layer_t *layer) {
     unsigned long flags;
     int status = -ENOENT;
+
+    if (!ushield_is_supervisor_current())
+        return -EPERM;
 
     spin_lock_irqsave(&registry.lock, flags);
 
@@ -139,10 +161,6 @@ static int target_rule_push_delta(const ushield_delta_layer_t *layer) {
                 rule->layers[slot] = copy;
                 rule->layer_count++;
                 status = 0;
-                ushield_produce_event_master(USEP_(CONFIGURE),
-                                             "delta %u attached to '%s' (%u mounts, %u envs)\n",
-                                             slot, rule->binary_path, layer->mount_count,
-                                             layer->env_count);
             }
         } else {
             status = -ENOMEM;
@@ -150,13 +168,24 @@ static int target_rule_push_delta(const ushield_delta_layer_t *layer) {
     }
 
     spin_unlock_irqrestore(&registry.lock, flags);
+
+    if (status == 0)
+        ushield_produce_event_sys(USEP_(CONFIGURE), "delta attached (%u mounts, %u envs)\n",
+                                  layer->mount_count, layer->env_count);
     return status;
 }
 
+/*
+ * Add or update a resource hot-patch on a target.
+ * Security: supervisor only.
+ */
 static int target_rule_patch(const ushield_resource_patch_t *patch) {
     unsigned long flags;
     int idx;
     int status = -ENOENT;
+
+    if (!ushield_is_supervisor_current())
+        return -EPERM;
 
     spin_lock_irqsave(&registry.lock, flags);
 
@@ -192,11 +221,10 @@ static int target_rule_patch(const ushield_resource_patch_t *patch) {
     spin_unlock_irqrestore(&registry.lock, flags);
 
     if (status == 0)
-        ushield_produce_event_master(USEP_(CONFIGURE),
-                                     "patched %s:%llu on '%s' (action 0x%02x, errno %d)\n",
-                                     ushield_resource_name(patch->resource_type),
-                                     (unsigned long long)patch->resource_id, patch->binary_path,
-                                     patch->action, patch->override_errno);
+        ushield_produce_event_sys(USEP_(CONFIGURE), "patched %s:%llu on '%s' (action 0x%02x)\n",
+                                  ushield_resource_name(patch->resource_type),
+                                  (unsigned long long)patch->resource_id, patch->binary_path,
+                                  patch->action);
     return status;
 }
 
@@ -211,8 +239,6 @@ static int ushield_open(struct inode *inode, struct file *file) {
 }
 
 static int ushield_release(struct inode *inode, struct file *file) {
-    /* Stop every container without holding the registry lock around the calls
-     * (container_stop takes it itself -> would otherwise deadlock). */
     uint32_t count;
 
     spin_lock(&registry.lock);
@@ -224,10 +250,6 @@ static int ushield_release(struct inode *inode, struct file *file) {
 
     ushield_produce_event_req(USHIELD_EVENT_REQ_CLOSE_DEVICE, "device closed by pid %d\n", cp);
     return 0;
-}
-
-static bool caller_is_supervisor(void) {
-    return current_cred()->uid.val == 0;
 }
 
 static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg) {
@@ -242,38 +264,114 @@ static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg
     }
 
     case USHIELD_IOC_REGISTER_SUPERVISOR: {
+        ushield_password_t pw;
         unsigned long flags;
-        pid_t previous;
+        int rc;
 
-        if (!caller_is_supervisor()) {
-            ushield_produce_event_alarm_permd(0, 0, "pid %d tried to become supervisor\n", cp);
-            return -EPERM;
+        if (copy_from_user(&pw, (void __user *)arg, sizeof(pw)))
+            return -EFAULT;
+        pw.value[USHIELD_MAX_PASSWORD - 1] = '\0';
+
+        rc = ushield_verify_supervisor(pw.value);
+        if (rc < 0) {
+            ushield_produce_event_alarm_permd(0, 0, "pid %d failed supervisor auth\n", cp);
+            return rc;
         }
 
         spin_lock_irqsave(&registry.lock, flags);
-        previous = registry.master_daemon_pid;
-        if (previous && previous != cp && ushield_process_is_alive(previous)) {
+        if (registry.supervisor.kind == USHIELD_PRINCIPAL_PID && ushield_supervisor_alive() &&
+            !ushield_is_supervisor_current()) {
             spin_unlock_irqrestore(&registry.lock, flags);
-            ushield_produce_event_alarm(0, 0, "supervisor %d still alive, refusing pid %d\n",
-                                        previous, cp);
+            ushield_produce_event_alarm(0, 0, "supervisor %u still alive, refusing pid %d\n",
+                                        registry.supervisor.id, cp);
             return -EBUSY;
         }
-        registry.master_daemon_pid = cp;
+        registry.supervisor = ushield_principal_current_task();
         spin_unlock_irqrestore(&registry.lock, flags);
 
-        ushield_produce_event_master(USHIELD_EVENT_MASTER_REGISTER, "pid %d is supervisor\n", cp);
+        ushield_produce_event_sys(USUP_(REGISTER), "pid %d is supervisor\n", cp);
         return 0;
+    }
+
+    case USHIELD_IOC_SET_PASSWORD: {
+        ushield_password_t pw;
+        int rc;
+
+        /* Security: only a supervisor may change the password, and among
+         * supervisors only root or a principal granted PASSWD. */
+        if (current_cred()->uid.val != 0 && !ushield_is_supervisor_current())
+            return -EPERM;
+        if (ushield_authorize(&registry.supervisor_acl, USHIELD_PERM_PASSWD) < 0)
+            return -EPERM;
+        if (copy_from_user(&pw, (void __user *)arg, sizeof(pw)))
+            return -EFAULT;
+        pw.value[USHIELD_MAX_PASSWORD - 1] = '\0';
+
+        rc = ushield_password_set(pw.value, &pw);
+        if (rc)
+            return rc;
+        if (copy_to_user((void __user *)arg, &pw, sizeof(pw)))
+            return -EFAULT;
+
+        ushield_produce_event_sys(USUP_(SET_PASSWORD), "password %s by pid %d\n",
+                                  ushield_password_enabled() ? "set" : "cleared", cp);
+        return 0;
+    }
+
+    case USHIELD_IOC_SET_PASSWORD_HASH: {
+        ushield_password_t pw;
+        int rc;
+
+        if (current_cred()->uid.val != 0 && !ushield_is_supervisor_current())
+            return -EPERM;
+        if (ushield_authorize(&registry.supervisor_acl, USHIELD_PERM_PASSWD) < 0)
+            return -EPERM;
+        if (copy_from_user(&pw, (void __user *)arg, sizeof(pw)))
+            return -EFAULT;
+        rc = ushield_password_set_hash(&pw);
+        return rc;
+    }
+
+    case USHIELD_IOC_SUPERVISOR_ACL_ADD:
+    case USHIELD_IOC_SUPERVISOR_ACL_DEL: {
+        ushield_acl_request_t req;
+        unsigned long flags;
+        int rc;
+
+        /* Security: root or the current supervisor manages who may change the
+         * password (the ACL entry is what later gates SET_PASSWORD). */
+        if (current_cred()->uid.val != 0 && !ushield_is_supervisor_current())
+            return -EPERM;
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+            return -EFAULT;
+
+        spin_lock_irqsave(&registry.lock, flags);
+        if (cmd == USHIELD_IOC_SUPERVISOR_ACL_ADD)
+            rc = ushield_acl_set(&registry.supervisor_acl, &req.entry);
+        else
+            rc = ushield_acl_del(&registry.supervisor_acl, &req.entry.principal);
+        spin_unlock_irqrestore(&registry.lock, flags);
+
+        if (rc == 0)
+            ushield_produce_event_sys(USUP_(SET_PASSWORD),
+                                      "supervisor acl %s (kind %u id %u perms 0x%04x)\n",
+                                      cmd == USHIELD_IOC_SUPERVISOR_ACL_ADD ? "add" : "del",
+                                      req.entry.principal.kind, req.entry.principal.id,
+                                      req.entry.perms);
+        return rc;
     }
 
     case USHIELD_IOC_UNREGISTER_SUPERVISOR: {
         unsigned long flags;
 
+        if (!ushield_is_supervisor_current())
+            return -EPERM;
+
         spin_lock_irqsave(&registry.lock, flags);
-        if (registry.master_daemon_pid == cp)
-            registry.master_daemon_pid = 0;
+        registry.supervisor = ushield_principal_uid(0);
         spin_unlock_irqrestore(&registry.lock, flags);
 
-        ushield_produce_event_master(USHIELD_EVENT_MASTER_UNREGISTER, "pid %d stepped down\n", cp);
+        ushield_produce_event_sys(USUP_(UNREGISTER), "pid %d stepped down\n", cp);
         return 0;
     }
 
@@ -381,9 +479,53 @@ static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg
         }
     }
 
+    case USHIELD_IOC_ACL_ADD: {
+        ushield_acl_request_t req;
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+            return -EFAULT;
+        return ushield_container_acl_add(req.cid, &req.entry);
+    }
+
+    case USHIELD_IOC_ACL_DEL: {
+        ushield_acl_request_t req;
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+            return -EFAULT;
+        return ushield_container_acl_del(req.cid, &req.entry.principal);
+    }
+
+    case USHIELD_IOC_POLICY_SET: {
+        ushield_policy_t policy;
+        unsigned long flags;
+
+        if (!ushield_is_supervisor_current())
+            return -EPERM;
+        if (copy_from_user(&policy, (void __user *)arg, sizeof(policy)))
+            return -EFAULT;
+
+        spin_lock_irqsave(&registry.lock, flags);
+        int rc = ushield_policy_set(&policy);
+        spin_unlock_irqrestore(&registry.lock, flags);
+
+        if (rc == 0)
+            ushield_produce_event_sys(USHIELD_EVENT_POLICY_SET,
+                                      "policy updated (default_allow 0x%02x, %u rules)\n",
+                                      policy.default_allow, policy.rule_count);
+        return rc;
+    }
+
+    case USHIELD_IOC_POLICY_GET: {
+        ushield_policy_t policy;
+        unsigned long flags;
+
+        spin_lock_irqsave(&registry.lock, flags);
+        ushield_policy_get(&policy);
+        spin_unlock_irqrestore(&registry.lock, flags);
+
+        return copy_to_user((void __user *)arg, &policy, sizeof(policy)) ? -EFAULT : 0;
+    }
+
     case USHIELD_IOC_PROCESS_CREATE:
     case USHIELD_IOC_PROCESS_CONFIGURE:
-        /* Not implemented yet. */
         return -ENOSYS;
 
     default:
@@ -403,9 +545,6 @@ static int ushield_mmap(struct file *file, struct vm_area_struct *vma) {
 
     pfn = virt_to_phys((void *)ring_buf) >> PAGE_SHIFT;
     vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
-
-    /* ring_buf is one contiguous, page-aligned block from __get_free_pages,
-     * so a single remap of the pfn range is all we need. */
     return remap_pfn_range(vma, vma->vm_start, pfn, size, vma->vm_page_prot);
 }
 
@@ -435,16 +574,19 @@ static int __init ushield_init(void) {
     ring_order = get_order(sizeof(struct ushield_ring_buffer));
     ring_buf = (struct ushield_ring_buffer *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, ring_order);
     if (!ring_buf) {
-        pr_err("failed to allocate telemetry ring (%lu bytes)\n",
-               (unsigned long)sizeof(struct ushield_ring_buffer));
+        pr_err("failed to allocate telemetry ring\n");
         return -ENOMEM;
     }
     ring_buf->capacity = USHIELD_RING_CAPACITY;
 
     spin_lock_init(&registry.lock);
-    registry.master_daemon_pid = 0;
+    registry.supervisor = ushield_principal_uid(0);
     registry.containers_count = 0;
     registry.rule_count = 0;
+    ushield_policy_reset();
+    registry.supervisor_acl.owner = ushield_principal_uid(0); /* root owns the role */
+    registry.supervisor_acl.base_mask = 0;
+    registry.supervisor_acl.acl_count = 0;
 
     ret = alloc_chrdev_region(&ushield_dev, 0, 1, USHIELD_DEVICE_NAME);
     if (ret < 0) {

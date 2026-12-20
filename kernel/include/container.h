@@ -3,19 +3,13 @@
 
 #include "event.h"
 #include "internals.h"
+#include "privilege.h"
 
 /*
- * Permission check for a container-scoped operation.
- *
- * Callers use the `ushield_container_security_check(cid, EVENT, RESOURCE)`
- * macro; the real function takes the resolved event/resource enums so it can
- * log a precise telemetry message.
+ * Container lifecycle. Every entry point authorizes the *current* task through
+ * the privilege framework (owner, ACL or supervisor) before touching state;
+ * the verb each one requires is noted at its definition in container.c.
  */
-int ushield_container_check(uint32_t cid, ushield_event_type_t event, ushield_resource_t resource);
-
-#define ushield_container_security_check(cid, event_name, resource)                                \
-    ushield_container_check((cid), USEC_(event_name), USHIELD_RES_##resource)
-
 int ushield_container_create(const ushield_container_spec_t *spec);
 int ushield_container_start(uint32_t cid);
 int ushield_container_pause(uint32_t cid);
@@ -26,5 +20,10 @@ int ushield_container_self_seal(uint32_t cid);
 int ushield_container_apply_rules(uint32_t cid);
 int ushield_container_configure_rule_add(uint32_t cid, uint32_t rule_id, ushield_rule_t *rule);
 int ushield_container_configure_rule_del(uint32_t cid, uint32_t rule_id);
+
+/* ACL mutation; requires SHARE on the container (owner or supervisor hold it
+ * implicitly). */
+int ushield_container_acl_add(uint32_t cid, const ushield_acl_t *entry);
+int ushield_container_acl_del(uint32_t cid, const ushield_principal_t *principal);
 
 #endif /* USHIELD_CONTAINER_H */

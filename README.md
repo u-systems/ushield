@@ -129,6 +129,12 @@ Convenience presets package the common cases without hiding the bits underneath:
 
 The Supervisor defines what non-supervisors may create and do: create containers, register target binaries, seal and start processes, and hand out ACL entries. That policy is the gate that turns "a low-privileged user can spin up a container" into a controlled decision rather than a hard-coded permission.
 
+### Supervisor password (optional)
+
+Root is always a valid supervisor and the recovery path, so a lost password can never lock the box. For non-root operation the supervisor may set a password: only a salted **PBKDF2-HMAC-SHA256** (100,000 rounds) is stored, in a root-only file (`/etc/ushield/ushield.conf`, mode `0600`); the plaintext is never written, and the comparison is constant-time. `REGISTER_SUPERVISOR` accepts a non-root process only if the password matches.
+
+Changing the password is itself a privilege. By default only **root** may do it. A root or current supervisor can grant `PASSWD` to a specific principal (or `*`) through the supervisor-role ACL (`USHIELD_IOC_SUPERVISOR_ACL_ADD` / `_DEL`), after which that principal, once it is a supervisor, may rotate the password too. Root owns the role and always holds every right, so by default **root > user-supervisor**; granting `PASSWD` (or more) makes a user-supervisor equivalent. Pinning the supervisor to one specific binary (so a non-root supervisor needs no password at all) is planned; see the roadmap.
+
 ---
 
 ## The Model
@@ -270,6 +276,30 @@ struct ushield_ring_buffer *ring =
 /* Consume ring->events[tail..head] in zero-copy shared memory */
 ```
 
+### 5. Share Access with an ACL, and Set the Creation Policy
+
+An owner (or the supervisor) hands out access at the bit level; the supervisor
+decides what non-supervisors may create:
+
+```c
+/* Grant uid 1001 VIEW, READ and DUMP on container 0, nothing more. */
+ushield_acl_request_t grant = {
+    .cid = 0,
+    .entry = { .principal = { .kind = USHIELD_PRINCIPAL_UID, .id = 1001 },
+               .perms     = USHIELD_PERM_OBSERVER }
+};
+ioctl(fd, USHIELD_IOC_ACL_ADD, &grant);
+ioctl(fd, USHIELD_IOC_ACL_DEL, &grant);   /* revoke: same principal */
+
+/* Supervisor only: allow everyone to create containers, deny uid 1001 the rest. */
+ushield_policy_t policy = { .default_allow = USHIELD_CREATE_CONTAINER,
+                            .rule_count = 1,
+                            .rules[0] = { .principal = { .kind = USHIELD_PRINCIPAL_UID,
+                                                         .id = 1001 },
+                                          .deny = USHIELD_CREATE_TARGET } };
+ioctl(fd, USHIELD_IOC_POLICY_SET, &policy);
+```
+
 See `include/ushield_uapi.h` for the complete ABI, including `USHIELD_IOC_SEAL_SELF`, delta layer stacking, container lifecycle controls (`START`, `STOP`, `DELETE`, `DUMP`), and Ring-3 upcall hook registration.
 
 ---
@@ -285,18 +315,21 @@ See `include/ushield_uapi.h` for the complete ABI, including `USHIELD_IOC_SEAL_S
 | Lock-free telemetry ring (`mmap`), decoded by the daemon/test | ✅ working |
 | Container/process lifecycle skeleton | ✅ working |
 | `ushieldd` priv-sep daemon, end-to-end smoke test | ✅ working |
-| Supervisor + owner enforcement (`ushield_container_check` / `ushield_process_check`) | ✅ working, but the code still names the role `master_daemon_pid` |
-| Stable ownership identity | ❌ keyed on `pid_t` (recyclable); `pidfd` / `(pid, start_time)` planned |
-| Granular per-principal ACLs (bitmask + presets) | ⏳ not implemented |
-| Supervisor creation rules (gate non-supervisor create / register / seal) | ⏳ not implemented |
-| Supervisor global policy configuration | ⏳ not implemented |
+| Privilege framework: one evaluator (`ushield_authorize` / `ushield_authorize_create`) | ✅ working |
+| Stable identity (owner is a uid principal; PID principals pin `start_time`) | ✅ working |
+| Granular per-principal ACLs (`ACL_ADD` / `ACL_DEL`, bit-level + presets) | ✅ working |
+| Supervisor creation rules (`POLICY_SET` / `POLICY_GET`, per-principal overrides) | ✅ working |
+| Supervisor password (optional non-root auth, salted SHA-256 in a root-only file) | ✅ working |
+| Supervisor binary pinning (fs-verity / IMA) | ⏳ planned (kernel/fs bound; kept out on purpose) |
+| Policy/ACL persistence across unload/reboot | ⏳ planned (state is in-memory only; low priority) |
+| `master` renamed to `supervisor` everywhere | ✅ working |
 | Memory firewall | 🚧 in progress |
 | Syscall gate (allow-by-default + hook set) | 🚧 in progress |
 | `EMULATE` / `HOOK` upcall loop | 🚧 in progress |
 | Real namespaces/mounts, introspection (VMA/FD dump) | ⏳ planned |
 | HTTP API / Web UI | ⏳ planned |
 
-**What Ring 0 enforces today.** Every control `ioctl` passes through `ushield_container_check` or `ushield_process_check`. The current supervisor (`cp == master`) bypasses the matrix for everything; the owner of a container or process bypasses it for its own object; everyone else must hold the bit the operation maps to (`MGMT`, `READ`, `WRITE`, `EXEC`), and a failed check streams an `ATTENTION` event. So the supervisor and owner halves of the model are real today; ACLs, supervisor creation rules, and a stable ownership identity are the next steps, and the internal `master` naming is pending the rename to `supervisor`.
+**What Ring 0 enforces today.** Every control `ioctl` funnels into one evaluator. `ushield_authorize(set, verb)` resolves the *calling* task (never a caller-supplied actor) and allows it if it is the supervisor, the object's owner, or holds the verb bit through the base mask or an ACL grant; otherwise it denies and the caller streams an `ATTENTION` event. `ushield_authorize_create(class)` gates creation through the supervisor policy, so a low-privileged principal may create a container, register a target or seal a process only if the supervisor allows that class. Ownership is a uid principal, and PID principals carry the process start time, so a recycled pid cannot inherit rights. The ACL mechanics are per-bit (`READ`/`WRITE`/`EXEC`/`FS`/`NET`/`ENV`/`PROC`/`MGMT` plus `VIEW`/`CONFIGURE`/`START`/`STOP`/`PAUSE`/`DUMP`/`DELETE`/`SHARE`) with `OBSERVER`/`OPERATOR`/`ADMIN` presets.
 
 Until the firewall and gate land, µShield is not a security boundary, and we do not claim it is.
 
@@ -307,6 +340,10 @@ Until the firewall and gate land, µShield is not a security boundary, and we do
 - [x] **Phase 2** - canonical UAPI, supervisor registration.
 - [x] **Phase 3** - zero-copy telemetry ring (`mmap`).
 - [x] **Phase 4** - priv-sep daemon, target registry, delta layers, resource patches.
+- [x] **Privilege framework** - one evaluator, stable identities, owners, granular ACLs, supervisor creation rules.
+- [x] **Supervisor password** - optional non-root auth via a salted SHA-256 in a root-only file.
+- [ ] **Supervisor binary pinning** - fs-verity or IMA, so a pinned non-root binary needs no password.
+- [ ] **Persistence** - save and restore containers, targets, ACLs, deltas and patches. Today everything lives in kernel memory and is lost on unload or reboot; low priority.
 - [ ] **Phase 5** - syscall gate: mediate the firewall-moving set (seccomp + eBPF LSM).
 - [ ] **Phase 6** - memory firewall: sealed targets + page-permission enforcement.
 - [ ] **Phase 7** - `EMULATE` / `HOOK`: synthetic replies + Ring 3 upcall loop.
@@ -322,6 +359,9 @@ sudo apt-get install -y build-essential dwarves "linux-headers-$(uname -r)"
 
 make all                 # ushieldd + ushield.ko + tests
 sudo tests/run_smoke.sh  # build, load, end-to-end smoke test, unload
+
+# Optional: set the supervisor password (stored as a salted hash, mode 0600)
+sudo daemon/ushieldd --set-password
 ```
 
 Or manually:

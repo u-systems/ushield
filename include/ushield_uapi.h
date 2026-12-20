@@ -27,19 +27,19 @@
 #include <sys/types.h>
 #endif
 
-#define USHIELD_ABI_VERSION 0x00010000u /* 0.1.0 */
+#define USHIELD_ABI_VERSION 0x00020000u /* 0.2.0 */
 #define USHIELD_DEVICE_NAME "ushield"
 #define USHIELD_CLASS_NAME "ushield"
 
-/* ioctl magic: the one and only prefix for every command in this ABI. */
 #define USHIELD_IOC_MAGIC 'u'
 
 /* ------------------------------------------------------------------------- */
-/* Limits (keep these small; they are multiplied by per-object arrays)       */
+/* Limits                                                                    */
 /* ------------------------------------------------------------------------- */
 #define USHIELD_MAX_PATH 256
 #define USHIELD_NAME_MAX 64
 #define USHIELD_MAX_RULES 256
+#define USHIELD_MAX_ACLS 32
 #define USHIELD_MAX_DELTA_LAYERS 8
 #define USHIELD_MAX_MOUNTS 16
 #define USHIELD_MAX_ENVS 16
@@ -47,20 +47,47 @@
 #define USHIELD_MAX_CONTAINERS 256
 #define USHIELD_MAX_CHILDREN 256
 #define USHIELD_MAX_TARGET_RULES 256
+#define USHIELD_MAX_POLICY_RULES 16
+#define USHIELD_MAX_PASSWORD 64
 
 /* ------------------------------------------------------------------------- */
-/* Permission bitmask (per container / per process)                          */
+/* The permission namespace (verbs)                                          */
+/*                                                                           */
+/* One flat 32-bit space. Access to an object is granted by holding the verb  */
+/* bit the operation requires; creation verbs are checked against the         */
+/* supervisor policy instead (see USHIELD_CREATE_*).                          */
 /* ------------------------------------------------------------------------- */
+/* data and domains */
 #define USHIELD_PERM_NONE 0x00000000u
-#define USHIELD_PERM_READ (1u << 0) /* read data / memory */
-#define USHIELD_PERM_WRITE (1u << 1) /* write data / memory */
-#define USHIELD_PERM_EXEC (1u << 2) /* execute */
-#define USHIELD_PERM_FS (1u << 3) /* filesystem beyond the sandbox */
-#define USHIELD_PERM_NET (1u << 4) /* network */
-#define USHIELD_PERM_ENV (1u << 5) /* environment */
-#define USHIELD_PERM_PROC (1u << 6) /* process / signal */
-#define USHIELD_PERM_MGMT (1u << 7) /* reconfiguration of the sandbox itself */
-#define USHIELD_PERM_ALL 0x000000FFu
+#define USHIELD_PERM_READ (1u << 0)
+#define USHIELD_PERM_WRITE (1u << 1)
+#define USHIELD_PERM_EXEC (1u << 2)
+#define USHIELD_PERM_FS (1u << 3)
+#define USHIELD_PERM_NET (1u << 4)
+#define USHIELD_PERM_ENV (1u << 5)
+#define USHIELD_PERM_PROC (1u << 6)
+#define USHIELD_PERM_MGMT (1u << 7)
+/* object verbs */
+#define USHIELD_PERM_VIEW (1u << 8)
+#define USHIELD_PERM_CONFIGURE (1u << 9)
+#define USHIELD_PERM_START (1u << 10)
+#define USHIELD_PERM_STOP (1u << 11)
+#define USHIELD_PERM_PAUSE (1u << 12)
+#define USHIELD_PERM_DUMP (1u << 13)
+#define USHIELD_PERM_DELETE (1u << 14)
+#define USHIELD_PERM_SHARE (1u << 15)
+#define USHIELD_PERM_PASSWD (1u << 16) /* change the supervisor password */
+
+/* convenience presets (the bits stay the real mechanism) */
+#define USHIELD_PERM_OBSERVER (USHIELD_PERM_VIEW | USHIELD_PERM_READ | USHIELD_PERM_DUMP)
+#define USHIELD_PERM_OPERATOR                                                                      \
+    (USHIELD_PERM_OBSERVER | USHIELD_PERM_START | USHIELD_PERM_STOP | USHIELD_PERM_PAUSE |         \
+     USHIELD_PERM_WRITE)
+#define USHIELD_PERM_ADMIN                                                                         \
+    (USHIELD_PERM_OPERATOR | USHIELD_PERM_CONFIGURE | USHIELD_PERM_DELETE | USHIELD_PERM_SHARE |   \
+     USHIELD_PERM_MGMT | USHIELD_PERM_FS | USHIELD_PERM_NET | USHIELD_PERM_ENV |                   \
+     USHIELD_PERM_PROC | USHIELD_PERM_EXEC)
+#define USHIELD_PERM_ALL 0x0001FFFFu
 
 /* Back-compat aliases (older call sites used RO/WO/XO spelling). */
 #define USHIELD_PERM_RO USHIELD_PERM_READ
@@ -69,6 +96,79 @@
 #define USHIELD_PERM_RW (USHIELD_PERM_READ | USHIELD_PERM_WRITE)
 #define USHIELD_PERM_RX (USHIELD_PERM_READ | USHIELD_PERM_EXEC)
 #define USHIELD_PERM_RWX (USHIELD_PERM_READ | USHIELD_PERM_WRITE | USHIELD_PERM_EXEC)
+
+/* ------------------------------------------------------------------------- */
+/* Creation classes (gated by the supervisor policy, not by an object)        */
+/* ------------------------------------------------------------------------- */
+#define USHIELD_CREATE_CONTAINER (1u << 0)
+#define USHIELD_CREATE_TARGET (1u << 1)
+#define USHIELD_CREATE_PROCESS (1u << 2)
+#define USHIELD_CREATE_ACL (1u << 3)
+#define USHIELD_CREATE_ALL                                                                         \
+    (USHIELD_CREATE_CONTAINER | USHIELD_CREATE_TARGET | USHIELD_CREATE_PROCESS |                   \
+     USHIELD_CREATE_ACL)
+
+/* ------------------------------------------------------------------------- */
+/* Principals and ACLs                                                       */
+/* ------------------------------------------------------------------------- */
+typedef enum ushield_principal_kind {
+    USHIELD_PRINCIPAL_ANY = 0, /* wildcard, matches everyone */
+    USHIELD_PRINCIPAL_UID = 1, /* id is a uid */
+    USHIELD_PRINCIPAL_GID = 2, /* id is a gid */
+    USHIELD_PRINCIPAL_PID = 3, /* id is a pid, start is its start time */
+} ushield_principal_kind_t;
+
+/*
+ * A stable identity. PID principals carry the process start time so a
+ * recycled pid can never inherit another principal's rights.
+ */
+typedef struct ushield_principal {
+    uint32_t kind; /* ushield_principal_kind_t */
+    uint32_t id;   /* uid / gid / pid */
+    uint64_t start; /* process start time for PID, else 0 */
+} ushield_principal_t;
+
+/* One grant: a principal plus the verb bits it holds. */
+typedef struct ushield_acl {
+    ushield_principal_t principal;
+    uint32_t perms; /* USHIELD_PERM_* */
+    uint32_t reserved;
+} ushield_acl_t;
+
+/* ACL_ADD / ACL_DEL payload: which container, and the entry to add/remove. */
+typedef struct ushield_acl_request {
+    uint32_t cid;
+    uint32_t reserved;
+    ushield_acl_t entry;
+} ushield_acl_request_t;
+
+/* ------------------------------------------------------------------------- */
+/* Supervisor policy: who may create what                                    */
+/* ------------------------------------------------------------------------- */
+typedef struct ushield_policy_rule {
+    ushield_principal_t principal;
+    uint32_t allow; /* USHIELD_CREATE_* allowed for this principal */
+    uint32_t deny;  /* USHIELD_CREATE_* denied for this principal (wins) */
+} ushield_policy_rule_t;
+
+typedef struct ushield_policy {
+    uint32_t default_allow; /* USHIELD_CREATE_* allowed unless a rule says otherwise */
+    uint32_t rule_count;
+    ushield_policy_rule_t rules[USHIELD_MAX_POLICY_RULES];
+} ushield_policy_t;
+
+/* ------------------------------------------------------------------------- */
+/* Supervisor password (optional; root is always a valid supervisor)         */
+/*                                                                           */
+/* The password is a shared secret that lets a non-root process become the    */
+/* supervisor. Only the salted SHA-256 is stored, never the password.        */
+/* ------------------------------------------------------------------------- */
+typedef struct ushield_password {
+    char value[USHIELD_MAX_PASSWORD]; /* plaintext, for SET and REGISTER */
+    uint8_t salt[16];                 /* out of SET, in for SET_HASH */
+    uint8_t hash[32];                 /* out of SET, in for SET_HASH */
+    uint32_t iterations;              /* PBKDF2 rounds; out of SET, in for SET_HASH */
+} ushield_password_t;
 
 /* ------------------------------------------------------------------------- */
 /* Resource classes                                                          */
@@ -86,17 +186,12 @@ typedef enum ushield_resource {
 } ushield_resource_t;
 
 /* ------------------------------------------------------------------------- */
-/* Policy actions. These are flags; LOG may be OR-ed onto any action.        */
+/* Policy actions                                                            */
 /*                                                                           */
-/*   HOOK    - READ-ONLY hook. Calls a Ring 3 handler just to *observe* the   */
-/*             operation; the kernel then continues with its normal behavior. */
-/*   EMULATE - READ-WRITE hook. Calls a Ring 3 handler and *uses its result*: */
-/*             inspect, mutate, and return a synthetic value (a fake kernel   */
-/*             response). The real kernel path is skipped.                    */
-/*                                                                           */
-/* The intended Ring 3 experience is as simple as:                            */
-/*     emulate(SYS_openat, my_open_handler);   // write hook                  */
-/*     hook(SYS_connect, log_connect);          // read hook                  */
+/*   HOOK    - READ-ONLY hook. Calls a Ring 3 handler just to observe; the    */
+/*             kernel then continues with its normal behavior.                */
+/*   EMULATE - READ-WRITE hook. Calls a Ring 3 handler and uses its result:   */
+/*             inspect, mutate, and return a synthetic (fake kernel) reply.   */
 /* ------------------------------------------------------------------------- */
 #define USHIELD_ACTION_NONE 0x00u
 #define USHIELD_ACTION_ALLOW 0x01u   /* let the host kernel handle it */
@@ -198,7 +293,7 @@ typedef struct ushield_target {
 } ushield_target_t;
 
 typedef struct ushield_container_spec {
-    uint32_t permissions;   /* USHIELD_PERM_* for the whole container */
+    uint32_t permissions;   /* default (base) verb mask for the container */
     uint32_t base_template; /* ushield_base_t */
 } ushield_container_spec_t;
 
@@ -230,8 +325,13 @@ typedef enum ushield_event_type {
     USHIELD_EVENT_PROCESS_CONFIGURE = 35,
     USHIELD_EVENT_PROCESS_SEAL = 36,
 
-    USHIELD_EVENT_MASTER_REGISTER = 50,
-    USHIELD_EVENT_MASTER_UNREGISTER = 51,
+    USHIELD_EVENT_SUPERVISOR_REGISTER = 50,
+    USHIELD_EVENT_SUPERVISOR_UNREGISTER = 51,
+    USHIELD_EVENT_SUPERVISOR_SET_PASSWORD = 52,
+
+    USHIELD_EVENT_ACL_SET = 60,
+    USHIELD_EVENT_ACL_DEL = 61,
+    USHIELD_EVENT_POLICY_SET = 62,
 
     USHIELD_EVENT_REQ_PING = 70,
     USHIELD_EVENT_REQ_VERSION = 71,
@@ -245,7 +345,7 @@ typedef enum ushield_event_type {
 
 #define USEC_(name) USHIELD_EVENT_CONTAINER_##name
 #define USEP_(name) USHIELD_EVENT_PROCESS_##name
-#define USEM_(name) USHIELD_EVENT_MASTER_##name
+#define USUP_(name) USHIELD_EVENT_SUPERVISOR_##name
 #define USER_(name) USHIELD_EVENT_REQ_##name
 
 struct ushield_event {
@@ -261,8 +361,6 @@ struct ushield_event {
     char message[USHIELD_EVENT_MESSAGE_SIZE];
 };
 
-/* Single-producer / single-consumer lock-free ring. Producers bump head,
- * consumers bump tail; both indices are free-running (masked by capacity). */
 struct ushield_ring_buffer {
     uint32_t head;
     uint32_t tail;
@@ -277,9 +375,16 @@ struct ushield_ring_buffer {
 #define USHIELD_IOC_PING _IO(USHIELD_IOC_MAGIC, 0)
 #define USHIELD_IOC_GET_VERSION _IOR(USHIELD_IOC_MAGIC, 1, uint32_t)
 
-#define USHIELD_IOC_REGISTER_SUPERVISOR _IO(USHIELD_IOC_MAGIC, 2)
+#define USHIELD_IOC_REGISTER_SUPERVISOR _IOW(USHIELD_IOC_MAGIC, 2, ushield_password_t)
 #define USHIELD_IOC_UNREGISTER_SUPERVISOR _IO(USHIELD_IOC_MAGIC, 3)
 #define USHIELD_IOC_SEAL_SELF _IOW(USHIELD_IOC_MAGIC, 4, uint32_t)
+#define USHIELD_IOC_SET_PASSWORD _IOWR(USHIELD_IOC_MAGIC, 44, ushield_password_t)
+#define USHIELD_IOC_SET_PASSWORD_HASH _IOW(USHIELD_IOC_MAGIC, 45, ushield_password_t)
+
+/* Supervisor-role ACL: who may change the password once they are supervisor.
+ * Root is the owner and always holds PASSWD; a user-supervisor needs a grant. */
+#define USHIELD_IOC_SUPERVISOR_ACL_ADD _IOW(USHIELD_IOC_MAGIC, 46, ushield_acl_request_t)
+#define USHIELD_IOC_SUPERVISOR_ACL_DEL _IOW(USHIELD_IOC_MAGIC, 47, ushield_acl_request_t)
 
 #define USHIELD_IOC_REGISTER_TARGET _IOW(USHIELD_IOC_MAGIC, 5, ushield_target_config_t)
 #define USHIELD_IOC_UNREGISTER_TARGET _IOW(USHIELD_IOC_MAGIC, 6, ushield_target_config_t)
@@ -299,5 +404,10 @@ struct ushield_ring_buffer {
 #define USHIELD_IOC_PROCESS_PAUSE _IOW(USHIELD_IOC_MAGIC, 34, ushield_target_t)
 #define USHIELD_IOC_PROCESS_STOP _IOW(USHIELD_IOC_MAGIC, 35, ushield_target_t)
 #define USHIELD_IOC_PROCESS_CONFIGURE _IOW(USHIELD_IOC_MAGIC, 36, ushield_target_t)
+
+#define USHIELD_IOC_ACL_ADD _IOW(USHIELD_IOC_MAGIC, 40, ushield_acl_request_t)
+#define USHIELD_IOC_ACL_DEL _IOW(USHIELD_IOC_MAGIC, 41, ushield_acl_request_t)
+#define USHIELD_IOC_POLICY_SET _IOW(USHIELD_IOC_MAGIC, 42, ushield_policy_t)
+#define USHIELD_IOC_POLICY_GET _IOR(USHIELD_IOC_MAGIC, 43, ushield_policy_t)
 
 #endif /* USHIELD_UAPI_H */
