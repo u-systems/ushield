@@ -5,7 +5,7 @@
  *   ushieldd-core : runs as root, talks to /dev/ushield (ioctls + mmap ring),
  *                   owns the target rules and executes policy.
  *   ushieldd-http : forked worker that drops privileges and can only talk to
- *                   the master over an AF_UNIX socketpair. (HTTP/Web UI is a
+ *                   the supervisor over an AF_UNIX socketpair. (HTTP/Web UI is a
  *                   later phase; today the worker just exercises the IPC.)
  *
  * Build: make -C daemon
@@ -24,6 +24,7 @@
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -61,14 +62,14 @@ static void run_http_worker(int ipc_fd) {
     char reply[64] = {0};
     ssize_t n = read(ipc_fd, reply, sizeof(reply) - 1);
     if (n > 0)
-        log_info("[http] master replied: '%s'\n", reply);
+        log_info("[http] supervisor replied: '%s'\n", reply);
 
     close(ipc_fd);
     log_info("[http] worker exiting\n");
     exit(EXIT_SUCCESS);
 }
 
-/* ---- ushieldd-core: privileged master ---------------------------------- */
+/* ---- ushieldd-core: privileged supervisor ---------------------------------- */
 
 static int open_device(void) {
     int fd = open("/dev/" USHIELD_DEVICE_NAME, O_RDWR);
@@ -174,7 +175,88 @@ static void drain_telemetry(struct ushield_ring_buffer *ring) {
     }
 }
 
-int main(void) {
+
+#define USHIELD_CONF_PATH "/etc/ushield/ushield.conf"
+
+static int hex_to_bytes(const char *hex, uint8_t *out, size_t out_len) {
+    for (size_t i = 0; i < out_len; i++) {
+        char b[3] = {hex[2 * i], hex[2 * i + 1], 0};
+        char *end = NULL;
+        long v = strtol(b, &end, 16);
+        if (end != b + 2)
+            return -1;
+        out[i] = (uint8_t)v;
+    }
+    return 0;
+}
+
+static void bytes_to_hex(const uint8_t *in, size_t n, char *out) {
+    static const char h[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[2 * i] = h[in[i] >> 4];
+        out[2 * i + 1] = h[in[i] & 0xf];
+    }
+    out[2 * n] = '\0';
+}
+
+/* Load the stored salt+hash into the kernel (no plaintext anywhere). */
+static void load_password(int fd) {
+    FILE *f = fopen(USHIELD_CONF_PATH, "r");
+    char line[256];
+    ushield_password_t pw = {0};
+    int have_salt = 0, have_hash = 0;
+
+    if (!f)
+        return;
+    while (fgets(line, sizeof(line), f)) {
+        char *nl = strchr(line, '\n');
+        if (nl)
+            *nl = '\0';
+        if (strncmp(line, "salt=", 5) == 0 && strlen(line + 5) == 32) {
+            hex_to_bytes(line + 5, pw.salt, 16);
+            have_salt = 1;
+        } else if (strncmp(line, "hash=", 5) == 0 && strlen(line + 5) == 64) {
+            hex_to_bytes(line + 5, pw.hash, 32);
+            have_hash = 1;
+        } else if (strncmp(line, "iterations=", 11) == 0) {
+            pw.iterations = (uint32_t)strtoul(line + 11, NULL, 10);
+        }
+    }
+    fclose(f);
+    if (have_salt && have_hash && ioctl(fd, USHIELD_IOC_SET_PASSWORD_HASH, &pw) == 0)
+        log_info("[core] loaded supervisor password hash from %s\n", USHIELD_CONF_PATH);
+}
+
+/* Ask for a password, store only its salted hash, and persist the hash. */
+static int set_password(int fd) {
+    ushield_password_t pw = {0};
+    char *p = getpass("New supervisor password: ");
+    char salt_hex[33], hash_hex[65];
+    int cfd;
+
+    if (!p)
+        return -1;
+    snprintf(pw.value, sizeof(pw.value), "%s", p);
+    if (ioctl(fd, USHIELD_IOC_SET_PASSWORD, &pw) < 0) {
+        log_perror("SET_PASSWORD");
+        return -1;
+    }
+    bytes_to_hex(pw.salt, 16, salt_hex);
+    bytes_to_hex(pw.hash, 32, hash_hex);
+
+    mkdir("/etc/ushield", 0700);
+    cfd = open(USHIELD_CONF_PATH, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (cfd < 0) {
+        log_perror("open " USHIELD_CONF_PATH);
+        return -1;
+    }
+    dprintf(cfd, "salt=%s\nhash=%s\niterations=%u\n", salt_hex, hash_hex, pw.iterations);
+    close(cfd);
+    log_info("[core] supervisor password set (%s, mode 0600)\n", USHIELD_CONF_PATH);
+    return 0;
+}
+
+int main(int argc, char **argv) {
     int sv[2];
     int dev_fd;
     int status;
@@ -187,6 +269,16 @@ int main(void) {
         log_err("must run as root (needs /dev/" USHIELD_DEVICE_NAME "); try: sudo %s\n",
                 "daemon/ushieldd");
         return EXIT_FAILURE;
+    }
+
+    if (argc > 1 && strcmp(argv[1], "--set-password") == 0) {
+        int fd = open_device();
+        int rc;
+        if (fd < 0)
+            return EXIT_FAILURE;
+        rc = set_password(fd);
+        close(fd);
+        return rc == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
     }
 
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
@@ -209,11 +301,14 @@ int main(void) {
     if (dev_fd < 0)
         goto fail;
 
-    if (ioctl(dev_fd, USHIELD_IOC_REGISTER_SUPERVISOR) < 0) {
+    load_password(dev_fd);
+
+    ushield_password_t pw = {0};
+    if (ioctl(dev_fd, USHIELD_IOC_REGISTER_SUPERVISOR, &pw) < 0) {
         log_perror("REGISTER_SUPERVISOR");
         goto fail;
     }
-    log_info("[core] registered as master supervisor\n");
+    log_info("[core] registered as supervisor\n");
 
     struct ushield_ring_buffer *ring =
         mmap(NULL, sizeof(*ring), PROT_READ | PROT_WRITE, MAP_SHARED, dev_fd, 0);

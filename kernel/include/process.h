@@ -3,14 +3,15 @@
 
 #include "event.h"
 #include "internals.h"
+#include "privilege.h"
 
+/*
+ * Process lifecycle. Like containers, every entry point authorizes the current
+ * task through the privilege framework; the required verb is noted in
+ * process.c.
+ */
 bool ushield_process_is_alive(pid_t pid);
 int ushield_process_find_idx(pid_t vpid, uint32_t *cid, uint32_t *pid);
-
-int ushield_process_check(uint32_t cid, uint32_t pid, ushield_event_type_t event_type);
-
-#define ushield_process_security_check(cid, pid, event_type)                                       \
-    ushield_process_check((cid), (pid), USEP_(event_type))
 
 int ushield_process_apply_rules(uint32_t cid, uint32_t pid);
 int ushield_process_configure_rule_add(uint32_t cid, uint32_t pid, uint32_t rule_id,

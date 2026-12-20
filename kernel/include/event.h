@@ -25,7 +25,7 @@ ushield_produce_event_fmt(ushield_event_type_t event_type, uint32_t cid, uint32_
 #define ushield_produce_event_process(event_type, cid, pid, fmt, ...)                              \
     ushield_produce_event_fmt((event_type), (cid), (pid), 0, 0, (fmt), ##__VA_ARGS__)
 
-#define ushield_produce_event_master(event_type, fmt, ...)                                         \
+#define ushield_produce_event_sys(event_type, fmt, ...)                                            \
     ushield_produce_event_fmt((event_type), 0, 0, 0, 0, (fmt), ##__VA_ARGS__)
 
 #define ushield_produce_event_req(event_type, fmt, ...)                                            \
