@@ -44,6 +44,7 @@ install-dist: all
 	@echo "==> staging into ./$(DIST_DIR)"
 	mkdir -p $(DIST_DIR)/bin $(DIST_DIR)/module
 	cp daemon/ushieldd $(DIST_DIR)/bin/
+	cp daemon/ushield-run $(DIST_DIR)/bin/
 	cp kernel/ushield.ko $(DIST_DIR)/module/
 	cp configs/ushield.conf $(DIST_DIR)/
 

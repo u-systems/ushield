@@ -27,7 +27,7 @@
 #include <sys/types.h>
 #endif
 
-#define USHIELD_ABI_VERSION 0x00020000u /* 0.2.0 */
+#define USHIELD_ABI_VERSION 0x00030000u /* 0.3.0 */
 #define USHIELD_DEVICE_NAME "ushield"
 #define USHIELD_CLASS_NAME "ushield"
 
@@ -49,6 +49,9 @@
 #define USHIELD_MAX_TARGET_RULES 256
 #define USHIELD_MAX_POLICY_RULES 16
 #define USHIELD_MAX_PASSWORD 64
+#define USHIELD_GROUP_NAME_MAX 32
+#define USHIELD_MAX_GROUPS 64
+#define USHIELD_MAX_GROUP_MEMBERS 32
 
 /* ------------------------------------------------------------------------- */
 /* The permission namespace (verbs)                                          */
@@ -141,6 +144,38 @@ typedef struct ushield_acl_request {
     uint32_t reserved;
     ushield_acl_t entry;
 } ushield_acl_request_t;
+
+/* ------------------------------------------------------------------------- */
+/* Principal groups                                                          */
+/*                                                                           */
+/* A named, mixed set of "who": users, groups, processes (by pid or by binary */
+/* path), containers, or specific processes inside a container. Groups are    */
+/* referenced by name in sharing and policy, so an operator can say "share    */
+/* this with team-a" once instead of listing every principal everywhere.      */
+/* ------------------------------------------------------------------------- */
+typedef enum ushield_member_kind {
+    USHIELD_MEMBER_ANY = 0,       /* matches everyone */
+    USHIELD_MEMBER_UID = 1,       /* id = uid */
+    USHIELD_MEMBER_GID = 2,       /* id = gid */
+    USHIELD_MEMBER_PID = 3,       /* id = pid, aux = start_time (0 = any) */
+    USHIELD_MEMBER_PATH = 4,      /* path = binary path */
+    USHIELD_MEMBER_CONTAINER = 5, /* id = container index */
+    USHIELD_MEMBER_PROCESS = 6,   /* id = container index, aux = process index */
+} ushield_member_kind_t;
+
+typedef struct ushield_member {
+    uint32_t kind; /* ushield_member_kind_t */
+    uint32_t id;
+    uint64_t aux;
+    char path[USHIELD_MAX_PATH];
+} ushield_member_t;
+
+typedef struct ushield_group {
+    char name[USHIELD_GROUP_NAME_MAX];
+    uint32_t member_count;
+    uint32_t reserved;
+    ushield_member_t members[USHIELD_MAX_GROUP_MEMBERS];
+} ushield_group_t;
 
 /* ------------------------------------------------------------------------- */
 /* Supervisor policy: who may create what                                    */
@@ -292,6 +327,14 @@ typedef struct ushield_target {
     uint32_t pid; /* process index within the container */
 } ushield_target_t;
 
+/* Register a host process into a container (the launcher knows the child pid
+ * and the intended binary path; pid 0 means "the calling task"). */
+typedef struct ushield_process_request {
+    uint32_t cid;
+    int32_t pid;                        /* host pid, or 0 for the caller */
+    char binary_path[USHIELD_MAX_PATH]; /* "" -> resolve from /proc */
+} ushield_process_request_t;
+
 typedef struct ushield_container_spec {
     uint32_t permissions;   /* default (base) verb mask for the container */
     uint32_t base_template; /* ushield_base_t */
@@ -332,6 +375,8 @@ typedef enum ushield_event_type {
     USHIELD_EVENT_ACL_SET = 60,
     USHIELD_EVENT_ACL_DEL = 61,
     USHIELD_EVENT_POLICY_SET = 62,
+    USHIELD_EVENT_GROUP_SET = 63,
+    USHIELD_EVENT_GROUP_DEL = 64,
 
     USHIELD_EVENT_REQ_PING = 70,
     USHIELD_EVENT_REQ_VERSION = 71,
@@ -404,10 +449,15 @@ struct ushield_ring_buffer {
 #define USHIELD_IOC_PROCESS_PAUSE _IOW(USHIELD_IOC_MAGIC, 34, ushield_target_t)
 #define USHIELD_IOC_PROCESS_STOP _IOW(USHIELD_IOC_MAGIC, 35, ushield_target_t)
 #define USHIELD_IOC_PROCESS_CONFIGURE _IOW(USHIELD_IOC_MAGIC, 36, ushield_target_t)
+#define USHIELD_IOC_REGISTER_PROCESS _IOW(USHIELD_IOC_MAGIC, 48, ushield_process_request_t)
 
 #define USHIELD_IOC_ACL_ADD _IOW(USHIELD_IOC_MAGIC, 40, ushield_acl_request_t)
 #define USHIELD_IOC_ACL_DEL _IOW(USHIELD_IOC_MAGIC, 41, ushield_acl_request_t)
 #define USHIELD_IOC_POLICY_SET _IOW(USHIELD_IOC_MAGIC, 42, ushield_policy_t)
 #define USHIELD_IOC_POLICY_GET _IOR(USHIELD_IOC_MAGIC, 43, ushield_policy_t)
+
+/* Named principal groups (see ushield_group_t). */
+#define USHIELD_IOC_GROUP_ADD _IOW(USHIELD_IOC_MAGIC, 50, ushield_group_t)
+#define USHIELD_IOC_GROUP_DEL _IOW(USHIELD_IOC_MAGIC, 51, ushield_group_t) /* uses name */
 
 #endif /* USHIELD_UAPI_H */

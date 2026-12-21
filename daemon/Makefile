@@ -1,12 +1,15 @@
 CC ?= gcc
 CFLAGS ?= -std=c11 -Wall -Wextra -pedantic -O2 -D_GNU_SOURCE
-SRC = src/main.c
-TARGET = ushieldd
+INCLUDE = -I../include
+TARGETS = ushieldd ushield-run
 
-all: $(TARGET)
+all: $(TARGETS)
 
-$(TARGET): $(SRC)
-	$(CC) $(CFLAGS) $(SRC) -o $(TARGET)
+ushieldd: src/main.c
+	$(CC) $(CFLAGS) $(INCLUDE) $< -o $@
+
+ushield-run: src/run.c
+	$(CC) $(CFLAGS) $(INCLUDE) $< -o $@
 
 clean:
-	rm -f $(TARGET)
+	rm -f $(TARGETS)
