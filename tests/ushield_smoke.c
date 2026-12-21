@@ -129,6 +129,31 @@ static int child_change_password(uid_t uid, const char *oldpw, const char *newpw
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+
+/* Fork a child at `uid` that tries to GROUP_ADD `name`. 0 = allowed, 1 = denied. */
+static int child_group_add(uid_t uid, const char *name) {
+    pid_t pid = fork();
+    if (pid < 0)
+        return -1;
+    if (pid == 0) {
+        if (setgid(uid) != 0 || setuid(uid) != 0)
+            _exit(2);
+        int fd = open("/dev/" USHIELD_DEVICE_NAME, O_RDWR);
+        if (fd < 0)
+            _exit(3);
+        ushield_group_t g = {0};
+        snprintf(g.name, sizeof(g.name), "%s", name);
+        g.member_count = 1;
+        g.members[0].kind = USHIELD_MEMBER_ANY;
+        long rc = ioctl(fd, USHIELD_IOC_GROUP_ADD, &g);
+        close(fd);
+        _exit(rc == 0 ? 0 : 1);
+    }
+    int status = 0;
+    waitpid(pid, &status, 0);
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
 int main(void) {
     int fd = open("/dev/" USHIELD_DEVICE_NAME, O_RDWR);
     if (fd < 0) {
@@ -225,6 +250,20 @@ int main(void) {
     cfg.base_template = USHIELD_BASE_MINIMAL;
     cfg.default_perm_mask = USHIELD_PERM_READ | USHIELD_PERM_EXEC;
     check("REGISTER_TARGET (policy allows)", ioctl(fd, USHIELD_IOC_REGISTER_TARGET, &cfg) == 0);
+
+    /* Groups: any principal may create and own a named group. */
+    ushield_group_t grp = {0};
+    snprintf(grp.name, sizeof(grp.name), "smoke-team");
+    grp.member_count = 1;
+    grp.members[0].kind = USHIELD_MEMBER_UID;
+    grp.members[0].id = (uint32_t)getuid();
+    check("GROUP_ADD (owner)", ioctl(fd, USHIELD_IOC_GROUP_ADD, &grp) == 0);
+    if (root) {
+        check("GROUP_ADD by foreign uid denied", child_group_add(65534, "smoke-team") == 1);
+    } else {
+        skip("GROUP_ADD by foreign uid (needs root)");
+    }
+    check("GROUP_DEL (owner)", ioctl(fd, USHIELD_IOC_GROUP_DEL, &grp) == 0);
 
     if (root) {
         /* Supervisor-only configuration. */

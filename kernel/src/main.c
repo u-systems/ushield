@@ -17,6 +17,7 @@
 
 #include "../include/container.h"
 #include "../include/event.h"
+#include "../include/group.h"
 #include "../include/internals.h"
 #include "../include/privilege.h"
 #include "../include/process.h"
@@ -24,7 +25,7 @@
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("tralsesec");
 MODULE_DESCRIPTION("uShield Ring 0 sandbox & telemetry module");
-MODULE_VERSION("0.2.0");
+MODULE_VERSION("0.3.0");
 
 /* Shared symbols, defined once here and referenced by the other TUs. */
 struct ushield_registry registry;
@@ -522,6 +523,37 @@ static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg
         spin_unlock_irqrestore(&registry.lock, flags);
 
         return copy_to_user((void __user *)arg, &policy, sizeof(policy)) ? -EFAULT : 0;
+    }
+
+    case USHIELD_IOC_GROUP_ADD: {
+        ushield_group_t *group = kmalloc(sizeof(*group), GFP_KERNEL);
+        int rc;
+        if (!group)
+            return -ENOMEM;
+        if (copy_from_user(group, (void __user *)arg, sizeof(*group))) {
+            kfree(group);
+            return -EFAULT;
+        }
+        group->name[USHIELD_GROUP_NAME_MAX - 1] = '\0';
+        rc = ushield_group_add(group);
+        kfree(group);
+        return rc;
+    }
+
+    case USHIELD_IOC_GROUP_DEL: {
+        char name[USHIELD_GROUP_NAME_MAX];
+        if (copy_from_user(name, (void __user *)arg, sizeof(name)))
+            return -EFAULT;
+        name[USHIELD_GROUP_NAME_MAX - 1] = '\0';
+        return ushield_group_del(name);
+    }
+
+    case USHIELD_IOC_REGISTER_PROCESS: {
+        ushield_process_request_t req;
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+            return -EFAULT;
+        req.binary_path[USHIELD_MAX_PATH - 1] = '\0';
+        return ushield_process_register(req.cid, req.pid, req.binary_path);
     }
 
     case USHIELD_IOC_PROCESS_CREATE:

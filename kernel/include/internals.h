@@ -68,6 +68,15 @@ struct ushield_target_rule {
     ushield_resource_patch_t *patches[USHIELD_MAX_RESOURCE_PATCHES];
 };
 
+/* A named group owns itself (its creator) so only the owner or the supervisor
+ * may edit it. Entries live in a fixed pool and are never freed (delete only
+ * clears `active`), so readers need no lock and cannot hit a use-after-free. */
+struct ushield_group_entry {
+    bool active;
+    uint32_t owner_uid;
+    ushield_group_t group;
+};
+
 struct ushield_registry {
     spinlock_t lock;
     ushield_principal_t supervisor; /* PID principal (pid + start), or ANY if none */
@@ -81,6 +90,8 @@ struct ushield_registry {
     ushield_container_t *containers[USHIELD_MAX_CONTAINERS];
     uint32_t rule_count;
     struct ushield_target_rule *target_rules[USHIELD_MAX_TARGET_RULES];
+    uint32_t groups_count;
+    struct ushield_group_entry groups[USHIELD_MAX_GROUPS];
 };
 
 extern struct ushield_ring_buffer *ring_buf;

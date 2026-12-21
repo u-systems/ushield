@@ -133,7 +133,9 @@ The Supervisor defines what non-supervisors may create and do: create containers
 
 Root is always a valid supervisor and the recovery path, so a lost password can never lock the box. For non-root operation the supervisor may set a password: only a salted **PBKDF2-HMAC-SHA256** (100,000 rounds) is stored, in a root-only file (`/etc/ushield/ushield.conf`, mode `0600`); the plaintext is never written, and the comparison is constant-time. `REGISTER_SUPERVISOR` accepts a non-root process only if the password matches.
 
-Changing the password is itself a privilege. By default only **root** may do it. A root or current supervisor can grant `PASSWD` to a specific principal (or `*`) through the supervisor-role ACL (`USHIELD_IOC_SUPERVISOR_ACL_ADD` / `_DEL`), after which that principal, once it is a supervisor, may rotate the password too. Root owns the role and always holds every right, so by default **root > user-supervisor**; granting `PASSWD` (or more) makes a user-supervisor equivalent. Pinning the supervisor to one specific binary (so a non-root supervisor needs no password at all) is planned; see the roadmap.
+Changing the password is itself a privilege. By default only **root** may do it. A root or current supervisor can grant `PASSWD` to a specific principal (or `*`) through the supervisor-role ACL (`USHIELD_IOC_SUPERVISOR_ACL_ADD` / `_DEL`), after which that principal, once it is a supervisor, may rotate the password too. Root owns the role and always holds every right, so by default **root > user-supervisor**; granting `PASSWD` (or more) makes a user-supervisor equivalent.
+
+The CLI (`ushieldd --set-password`) runs as root, so it can set or rotate the password **without becoming the supervisor**: it takes the password, hashes it correctly, and writes the salt+hash to the root-only config. A programmatic (non-CLI) caller, by contrast, must already be a supervisor (root, or a supervisor holding `PASSWD`). Pinning the supervisor to one specific binary (so a non-root supervisor needs no password at all) is planned; see the roadmap.
 
 ---
 
@@ -148,6 +150,7 @@ Every policy, environment, and runtime event in µShield maps to a small, compos
 | **Container** | A named isolation context combining a base layer, stacked delta layers, an owner (`PID`), a permission mask (`RO`, `WO`, `XO`), resource rules, and bound processes. |
 | **Process** | A sealed target workload running inside a container (tracked by host PID and internal slot index), capable of holding process-specific rule overrides. |
 | **Rule** | A single policy decision attached to a resource (`syscall`, `fd`, `file`, `net`, `env`, `proc`, `mem`): `ALLOW`, `DENY`, `HOOK`, or `EMULATE`, optionally combined with `LOG`. |
+| **Group** | A named set of "who" (uid / gid / pid / binary path / container / process), used by sharing and policy so a grant names a team once; owned by its creator. |
 | **Event** | A nanosecond-timestamped telemetry record (`create`, `start`, `pause`, `stop`, `delete`, `dump`, `configure`, `read`, `write`, `execute`, or policy denial) streamed via the lock-free `mmap` ring. |
 
 A container owns processes, both containers and processes own rules, delta layers shape the runtime environment, and events record every state transition in real time.
@@ -300,6 +303,28 @@ ushield_policy_t policy = { .default_allow = USHIELD_CREATE_CONTAINER,
 ioctl(fd, USHIELD_IOC_POLICY_SET, &policy);
 ```
 
+### 6. Run a Program in a Container (`ushield-run`)
+
+`ushield-run` builds a real container out of Linux namespaces and runs a program inside it:
+
+```sh
+# MINIMAL base: read-only /usr /lib /lib64 /bin /sbin /etc, plus /dev and /proc
+ushield-run --base minimal -- /bin/echo "hello from the container"
+
+# HOST_REFLECT: the whole host, read-only
+ushield-run --base host -- /bin/sh
+
+# share a host directory in read-write, set an env var, and mask /etc
+ushield-run --base minimal -b /srv/data:/data:rw -e APP=prod -k /etc -- /opt/app
+
+# isolate the network instead of sharing the host's
+ushield-run --base minimal --net none -- /bin/ping -c1 127.0.0.1
+```
+
+It works unprivileged where user namespaces are enabled (it takes a user namespace and maps root inside), and as root it uses the host uid directly. When `ushield.ko` is loaded, the launcher registers the process (`USHIELD_IOC_REGISTER_PROCESS`), so it appears in the telemetry ring and can carry per-process rules.
+
+Containerization is done with namespaces, not seccomp: sharing (a host path in, a container path out, or two containers together) is a bind mount or a passed fd, which a syscall filter cannot express. Ring 0 enforcement (the memory firewall and the syscall gate) will later replace the userspace isolation for the security-critical part.
+
 See `include/ushield_uapi.h` for the complete ABI, including `USHIELD_IOC_SEAL_SELF`, delta layer stacking, container lifecycle controls (`START`, `STOP`, `DELETE`, `DUMP`), and Ring-3 upcall hook registration.
 
 ---
@@ -313,20 +338,25 @@ See `include/ushield_uapi.h` for the complete ABI, including `USHIELD_IOC_SEAL_S
 | `ushield.ko` builds (`modpost` + BTF) and loads; `/dev/ushield` | ✅ working |
 | Control `ioctl`s, target registry, delta layers, resource patches | ✅ working |
 | Lock-free telemetry ring (`mmap`), decoded by the daemon/test | ✅ working |
-| Container/process lifecycle skeleton | ✅ working |
+| Container/process lifecycle + permission checks | ✅ working |
+| Userspace container launcher (`ushield-run`): user/mount/pid/uts/ipc namespaces, base templates, delta mounts, exec | ✅ working |
+| Kernel process registration (`USHIELD_IOC_REGISTER_PROCESS`) and per-process telemetry | ✅ working |
+| Kernel-side containerization (base/deltas applied in Ring 0) and memory firewall | 🚧 skeleton |
+| Network namespace isolation / sharing (netns + veth + port forward) | ⏳ planned |
 | `ushieldd` priv-sep daemon, end-to-end smoke test | ✅ working |
 | Privilege framework: one evaluator (`ushield_authorize` / `ushield_authorize_create`) | ✅ working |
 | Stable identity (owner is a uid principal; PID principals pin `start_time`) | ✅ working |
 | Granular per-principal ACLs (`ACL_ADD` / `ACL_DEL`, bit-level + presets) | ✅ working |
 | Supervisor creation rules (`POLICY_SET` / `POLICY_GET`, per-principal overrides) | ✅ working |
-| Supervisor password (optional non-root auth, salted SHA-256 in a root-only file) | ✅ working |
+| Named principal groups (`GROUP_ADD` / `GROUP_DEL`; uid/gid/pid/path/container/process members) | ✅ working |
+| Supervisor password (optional non-root auth, PBKDF2-HMAC-SHA256 in a root-only file) | ✅ working |
 | Supervisor binary pinning (fs-verity / IMA) | ⏳ planned (kernel/fs bound; kept out on purpose) |
 | Policy/ACL persistence across unload/reboot | ⏳ planned (state is in-memory only; low priority) |
 | `master` renamed to `supervisor` everywhere | ✅ working |
 | Memory firewall | 🚧 in progress |
 | Syscall gate (allow-by-default + hook set) | 🚧 in progress |
 | `EMULATE` / `HOOK` upcall loop | 🚧 in progress |
-| Real namespaces/mounts, introspection (VMA/FD dump) | ⏳ planned |
+| Introspection (VMA/FD dump, atomic pause/resume) | ⏳ planned |
 | HTTP API / Web UI | ⏳ planned |
 
 **What Ring 0 enforces today.** Every control `ioctl` funnels into one evaluator. `ushield_authorize(set, verb)` resolves the *calling* task (never a caller-supplied actor) and allows it if it is the supervisor, the object's owner, or holds the verb bit through the base mask or an ACL grant; otherwise it denies and the caller streams an `ATTENTION` event. `ushield_authorize_create(class)` gates creation through the supervisor policy, so a low-privileged principal may create a container, register a target or seal a process only if the supervisor allows that class. Ownership is a uid principal, and PID principals carry the process start time, so a recycled pid cannot inherit rights. The ACL mechanics are per-bit (`READ`/`WRITE`/`EXEC`/`FS`/`NET`/`ENV`/`PROC`/`MGMT` plus `VIEW`/`CONFIGURE`/`START`/`STOP`/`PAUSE`/`DUMP`/`DELETE`/`SHARE`) with `OBSERVER`/`OPERATOR`/`ADMIN` presets.
@@ -340,10 +370,16 @@ Until the firewall and gate land, µShield is not a security boundary, and we do
 - [x] **Phase 2** - canonical UAPI, supervisor registration.
 - [x] **Phase 3** - zero-copy telemetry ring (`mmap`).
 - [x] **Phase 4** - priv-sep daemon, target registry, delta layers, resource patches.
+- [x] **Principal groups** - named mixed sets (uid/gid/pid/binary path/container/process) for sharing and policy.
+- [ ] **Sharing (`USHIELD_IOC_SHARE`) and cross-process sealing** - share a resource from one principal/container to a group, and seal processes you own or are privileged over.
+- [x] **Container runtime (userspace)** - real user/mount/pid/uts/ipc namespaces, base templates, delta mounts, exec, and kernel process registration (`ushield-run`).
+- [ ] **Kernel containerization** - apply the base and delta layers, and run the memory firewall, in Ring 0. Today the kernel stores them and the launcher applies them in userspace.
+- [ ] **Network isolation and sharing** - netns + veth + port forwarding, or share the host netns, as a per-container choice.
 - [x] **Privilege framework** - one evaluator, stable identities, owners, granular ACLs, supervisor creation rules.
-- [x] **Supervisor password** - optional non-root auth via a salted SHA-256 in a root-only file.
+- [x] **Supervisor password** - optional non-root auth via a salted PBKDF2-HMAC-SHA256 in a root-only file.
 - [ ] **Supervisor binary pinning** - fs-verity or IMA, so a pinned non-root binary needs no password.
 - [ ] **Persistence** - save and restore containers, targets, ACLs, deltas and patches. Today everything lives in kernel memory and is lost on unload or reboot; low priority.
+- [ ] **Root supervisor takeover** - root should be able to force-takeover the role even while a non-root supervisor is alive (today root is stopped by the same `EBUSY`). Either evict the current supervisor, or take it over temporarily and hand it back. Not decided yet.
 - [ ] **Phase 5** - syscall gate: mediate the firewall-moving set (seccomp + eBPF LSM).
 - [ ] **Phase 6** - memory firewall: sealed targets + page-permission enforcement.
 - [ ] **Phase 7** - `EMULATE` / `HOOK`: synthetic replies + Ring 3 upcall loop.

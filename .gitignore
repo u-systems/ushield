@@ -1,5 +1,6 @@
 # Executables & Binaries
 daemon/ushieldd
+daemon/ushield-run
 dist/
 bin/
 

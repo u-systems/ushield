@@ -21,12 +21,7 @@ bool ushield_process_is_alive(pid_t pid) {
     return alive;
 }
 
-int ushield_process_find_idx(pid_t vpid, uint32_t *cid, uint32_t *pid) {
-    unsigned long flags;
-    int status = -ESRCH;
-
-    spin_lock_irqsave(&registry.lock, flags);
-
+int ushield_process_find_idx_locked(pid_t vpid, uint32_t *cid, uint32_t *pid) {
     for (uint32_t c = 0; c < registry.containers_count; c++) {
         ushield_container_t *container = registry.containers[c];
         if (!container)
@@ -36,13 +31,19 @@ int ushield_process_find_idx(pid_t vpid, uint32_t *cid, uint32_t *pid) {
             if (process && process->pid == vpid) {
                 *cid = c;
                 *pid = p;
-                status = 0;
-                goto out;
+                return 0;
             }
         }
     }
+    return -ESRCH;
+}
 
-out:
+int ushield_process_find_idx(pid_t vpid, uint32_t *cid, uint32_t *pid) {
+    unsigned long flags;
+    int status;
+
+    spin_lock_irqsave(&registry.lock, flags);
+    status = ushield_process_find_idx_locked(vpid, cid, pid);
     spin_unlock_irqrestore(&registry.lock, flags);
     return status;
 }
@@ -160,11 +161,61 @@ int ushield_process_configure_rule_del(uint32_t cid, uint32_t pid, uint32_t rule
     return ushield_rule_del(rule_id, &process->rules_count, process->rules);
 }
 
+/*
+ * Register a host process into a container.
+ * Security: requires EXEC on the container, so an owner or a grantee may seal
+ * a process but nobody else. The process inherits nothing implicitly: its own
+ * ACL set starts empty and its owner is the registering user.
+ */
+int ushield_process_register(uint32_t cid, int32_t host_pid, const char *binary_path) {
+    unsigned long flags;
+    ushield_container_t *container;
+    ushield_process_t *process;
+    int rc;
+
+    if (host_pid == 0)
+        host_pid = current->pid;
+
+    spin_lock_irqsave(&registry.lock, flags);
+    container = (cid < registry.containers_count) ? registry.containers[cid] : NULL;
+    if (!container) {
+        spin_unlock_irqrestore(&registry.lock, flags);
+        return -ESRCH;
+    }
+    rc = ushield_authorize(&container->authz, USHIELD_PERM_EXEC);
+    if (rc < 0) {
+        spin_unlock_irqrestore(&registry.lock, flags);
+        deny_process(cid, 0, "register");
+        return rc;
+    }
+    if (container->processes_count >= USHIELD_MAX_CHILDREN) {
+        spin_unlock_irqrestore(&registry.lock, flags);
+        return -ENOMEM;
+    }
+    process = kzalloc(sizeof(*process), GFP_KERNEL);
+    if (!process) {
+        spin_unlock_irqrestore(&registry.lock, flags);
+        return -ENOMEM;
+    }
+    process->id = container->processes_count;
+    process->pid = host_pid;
+    process->authz.owner = ushield_principal_current_user();
+    process->authz.base_mask = 0;
+    process->info.active = true;
+    process->info.created_ns = ktime_get_ns();
+    process->info.start_ns = process->info.created_ns;
+    if (binary_path && binary_path[0] != '\0')
+        strscpy(process->binary_path, binary_path, sizeof(process->binary_path));
+    container->processes[container->processes_count++] = process;
+    spin_unlock_irqrestore(&registry.lock, flags);
+
+    ushield_produce_event_process(USEP_(SEAL), cid, process->id, "pid %d sealed as '%s'\n", host_pid,
+                                  process->binary_path);
+    return (int)process->id;
+}
+
 int ushield_process_create(uint32_t cid, uint32_t pid) {
-    /* TODO: allocate a ushield_process_t, set authz.owner, record pid/path. */
-    (void)cid;
-    (void)pid;
-    return 0;
+    return ushield_process_register(cid, (int32_t)pid, NULL);
 }
 
 /*
