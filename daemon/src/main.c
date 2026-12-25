@@ -168,8 +168,8 @@ static void drain_telemetry(struct ushield_ring_buffer *ring) {
     log_info("[core] draining telemetry (%u event(s))\n", ring->head - ring->tail);
     while (ring->tail != ring->head) {
         const struct ushield_event *ev = &ring->events[ring->tail & (USHIELD_RING_CAPACITY - 1)];
-        log_info("[event] ts=%llu type=%u cid=%u pid=%u syscall=%u action=0x%02x  %s\n",
-                 (unsigned long long)ev->timestamp_ns, ev->event_type, ev->cid, ev->pid,
+        log_info("[event] ts=%llu type=%u box=%u pid=%u syscall=%u action=0x%02x  %s\n",
+                 (unsigned long long)ev->timestamp_ns, ev->event_type, ev->box, ev->pid,
                  ev->syscall_nr, ev->action, ev->message);
         ring->tail++;
     }

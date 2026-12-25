@@ -12,7 +12,7 @@
  * never a syscall filter.
  *
  * Usage:
- *   ushield-run [--base bare|minimal|host]
+ *   ushield-run [--base empty|minimal|clone|host]
  *               [-b SRC:DST[:ro|rw]]   bind a host path in (repeatable)
  *               [-t PATH]              tmpfs at PATH (repeatable)
  *               [-k PATH]              mask PATH with a tmpfs (repeatable)
@@ -48,7 +48,7 @@ struct run_opts {
     uid_t uid;
     gid_t gid;
     int dev_fd;
-    int cid;
+    int bid;
     const char *base;
     const char *root;      /* host staging dir for the new root */
     int net_host;
@@ -165,12 +165,15 @@ static int child_main(void *arg) {
     }
 
     if (strcmp(o->base, "host") == 0) {
-        bind_into(o->root, "/", "/", 1); /* read-only whole host view */
+        bind_into(o->root, "/", "/", 0); /* 1:1 host mirror, reachable */
+    } else if (strcmp(o->base, "clone") == 0) {
+        bind_into(o->root, "/", "/", 1); /* mediated 1:1 mirror, read-only */
     } else if (strcmp(o->base, "minimal") == 0) {
         const char *ro[] = {"/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", NULL};
         for (int i = 0; ro[i]; i++)
             bind_into(o->root, ro[i], ro[i], 1);
     }
+    /* EMPTY binds nothing; every base still needs /dev and /proc below. */
     /* Every base still needs /dev and /proc. */
     bind_into(o->root, "/dev", "/dev", 1);
     {
@@ -219,12 +222,12 @@ static int child_main(void *arg) {
 
     /* 7. Register the process with ushield.ko (fd was opened before fork, so it
      *    survives the namespace change). */
-    if (o->dev_fd >= 0 && o->cid >= 0) {
-        ushield_process_request_t req = {0};
-        req.cid = (uint32_t)o->cid;
+    if (o->dev_fd >= 0 && o->bid >= 0) {
+        ushield_seal_request_t req = {0};
+        req.box = (uint32_t)o->bid;
         req.pid = 0; /* the calling task */
         snprintf(req.binary_path, sizeof(req.binary_path), "%s", o->prog[0]);
-        ioctl(o->dev_fd, USHIELD_IOC_REGISTER_PROCESS, &req);
+        ioctl(o->dev_fd, USHIELD_IOC_SEAL, &req);
     }
 
     /* 8. Run the program. */
@@ -234,14 +237,14 @@ static int child_main(void *arg) {
 }
 
 static void usage(void) {
-    fputs("usage: ushield-run [--base bare|minimal|host] [-b SRC:DST[:ro|rw]] "
+    fputs("usage: ushield-run [--base empty|minimal|clone|host] [-b SRC:DST[:ro|rw]] "
           "[-t PATH] [-k PATH] [-e K=V] [--net host|none] -- PROGRAM [ARGS...]\n",
           stderr);
     exit(2);
 }
 
 int main(int argc, char **argv) {
-    struct run_opts o = {.dev_fd = -1, .cid = -1, .base = "minimal", .net_host = 1,
+    struct run_opts o = {.dev_fd = -1, .bid = -1, .base = "minimal", .net_host = 1,
                          .uid = getuid(), .gid = getgid()};
     o.binds = calloc(argc, sizeof(char *));
     o.tmpfs = calloc(argc, sizeof(char *));
@@ -275,17 +278,19 @@ int main(int argc, char **argv) {
     /* Create the container in the kernel (optional: it may be unloaded). */
     o.dev_fd = open("/dev/" USHIELD_DEVICE_NAME, O_RDWR);
     if (o.dev_fd >= 0) {
-        ushield_container_spec_t spec = {.permissions = USHIELD_PERM_ADMIN};
-        if (strcmp(o.base, "bare") == 0)
-            spec.base_template = USHIELD_BASE_BARE;
+        ushield_box_spec_t spec = {.permissions = USHIELD_PERM_ADMIN};
+        if (strcmp(o.base, "empty") == 0)
+            spec.base_template = USHIELD_BASE_EMPTY;
+        else if (strcmp(o.base, "clone") == 0)
+            spec.base_template = USHIELD_BASE_CLONE;
         else if (strcmp(o.base, "host") == 0)
-            spec.base_template = USHIELD_BASE_HOST_REFLECT;
+            spec.base_template = USHIELD_BASE_HOST;
         else
             spec.base_template = USHIELD_BASE_MINIMAL;
-        o.cid = (int)ioctl(o.dev_fd, USHIELD_IOC_CONTAINER_CREATE, &spec);
-        if (o.cid < 0) {
-            warnx("CONTAINER_CREATE");
-            o.cid = -1;
+        o.bid = (int)ioctl(o.dev_fd, USHIELD_IOC_BOX_BUILD, &spec);
+        if (o.bid < 0) {
+            warnx("BOX_BUILD");
+            o.bid = -1;
         }
     }
 
@@ -315,8 +320,8 @@ int main(int argc, char **argv) {
     snprintf(cmd, sizeof(cmd), "umount -R %s 2>/dev/null; rmdir %s 2>/dev/null", o.root, o.root);
     if (system(cmd) != 0) { /* best effort */ }
     if (o.dev_fd >= 0) {
-        if (o.cid >= 0)
-            ioctl(o.dev_fd, USHIELD_IOC_CONTAINER_DELETE, &o.cid);
+        if (o.bid >= 0)
+            ioctl(o.dev_fd, USHIELD_IOC_BOX_DESTROY, &o.bid);
         close(o.dev_fd);
     }
     free(stack);

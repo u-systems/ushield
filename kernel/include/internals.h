@@ -19,6 +19,12 @@
 /* These structs hold kernel pointers and are therefore NOT part of the UAPI. */
 /* Every privileged object carries an `authz` ACL set; the privilege          */
 /* framework (privilege.c) is the only code that reads it to decide access.   */
+/*                                                                           */
+/* A `box` is the only isolation scope. It replaces what used to be a         */
+/* container and a group: it carries a base and delta layers, owns rules and  */
+/* processes, and holds a mixed set of members (uids, gids, pids, paths,      */
+/* other boxes, or specific processes). Boxes nest, so a box can contain other */
+/* boxes to any depth.                                                        */
 /* ------------------------------------------------------------------------- */
 
 typedef struct ushield_exec_info {
@@ -31,7 +37,7 @@ typedef struct ushield_exec_info {
 
 typedef struct ushield_process {
     ushield_acl_set_t authz;
-    uint32_t id; /* index inside the container (not a host pid) */
+    uint32_t id; /* index inside the box (not a host pid) */
     int32_t pid; /* host pid */
     uint32_t rules_count;
     uint32_t children_count;
@@ -41,18 +47,22 @@ typedef struct ushield_process {
     ushield_rule_t *rules[USHIELD_MAX_RULES];
 } ushield_process_t;
 
-typedef struct ushield_container {
+typedef struct ushield_box {
     ushield_acl_set_t authz;
     uint32_t id;
-    uint32_t base; /* ushield_base_t */
+    uint32_t base;           /* ushield_base_t */
+    uint32_t default_action; /* USHIELD_ACTION_* for an unlisted access (0 = deny+kill) */
     uint32_t processes_count;
     uint32_t rules_count;
     uint32_t delta_layer_count;
+    uint32_t member_count;
+    char name[USHIELD_BOX_NAME_MAX];
     ushield_exec_info_t info;
     ushield_delta_layer_t *delta_layers[USHIELD_MAX_DELTA_LAYERS];
     ushield_rule_t *rules[USHIELD_MAX_RULES];
     ushield_process_t *processes[USHIELD_MAX_CHILDREN];
-} ushield_container_t;
+    ushield_member_t members[USHIELD_MAX_MEMBERS];
+} ushield_box_t;
 
 /* A per-binary execution rule, registered by the supervisor. When a binary
  * matching `binary_path` starts, it is sealed under these policy layers. */
@@ -68,15 +78,6 @@ struct ushield_target_rule {
     ushield_resource_patch_t *patches[USHIELD_MAX_RESOURCE_PATCHES];
 };
 
-/* A named group owns itself (its creator) so only the owner or the supervisor
- * may edit it. Entries live in a fixed pool and are never freed (delete only
- * clears `active`), so readers need no lock and cannot hit a use-after-free. */
-struct ushield_group_entry {
-    bool active;
-    uint32_t owner_uid;
-    ushield_group_t group;
-};
-
 struct ushield_registry {
     spinlock_t lock;
     ushield_principal_t supervisor; /* PID principal (pid + start), or ANY if none */
@@ -86,12 +87,14 @@ struct ushield_registry {
     uint8_t supervisor_hash[32];
     uint32_t supervisor_iterations;
     bool supervisor_password_set;
-    uint32_t containers_count;
-    ushield_container_t *containers[USHIELD_MAX_CONTAINERS];
+    uint32_t boxes_count;
+    ushield_box_t *boxes[USHIELD_MAX_BOXES];
     uint32_t rule_count;
     struct ushield_target_rule *target_rules[USHIELD_MAX_TARGET_RULES];
-    uint32_t groups_count;
-    struct ushield_group_entry groups[USHIELD_MAX_GROUPS];
+    /* Global resource rules set by the supervisor. They resolve above every
+     * per-process and per-box rule. */
+    uint32_t supervisor_rule_count;
+    ushield_rule_t *supervisor_rules[USHIELD_MAX_RULES];
 };
 
 extern struct ushield_ring_buffer *ring_buf;
@@ -122,26 +125,24 @@ static inline int ushield_authorize_create(uint32_t create_class) {
 /* ------------------------------------------------------------------------- */
 static inline const char *ushield_event_name(ushield_event_type_t event) {
     switch (event) {
-    case USEC_(CREATE):
-        return "container.create";
-    case USEC_(START):
-        return "container.start";
-    case USEC_(PAUSE):
-        return "container.pause";
-    case USEC_(STOP):
-        return "container.stop";
-    case USEC_(DELETE):
-        return "container.delete";
-    case USEC_(DUMP):
-        return "container.dump";
-    case USEC_(CONFIGURE):
-        return "container.configure";
-    case USEC_(READ):
-        return "container.read";
-    case USEC_(WRITE):
-        return "container.write";
-    case USEC_(EXECUTE):
-        return "container.execute";
+    case USEB_(BUILD):
+        return "box.build";
+    case USEB_(DESTROY):
+        return "box.destroy";
+    case USEB_(FREEZE):
+        return "box.freeze";
+    case USEB_(THAW):
+        return "box.thaw";
+    case USEB_(DUMP):
+        return "box.dump";
+    case USEB_(CONFIGURE):
+        return "box.configure";
+    case USEB_(READ):
+        return "box.read";
+    case USEB_(WRITE):
+        return "box.write";
+    case USEB_(EXECUTE):
+        return "box.execute";
     case USEP_(CREATE):
         return "process.create";
     case USEP_(START):

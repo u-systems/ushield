@@ -21,15 +21,15 @@ bool ushield_process_is_alive(pid_t pid) {
     return alive;
 }
 
-int ushield_process_find_idx_locked(pid_t vpid, uint32_t *cid, uint32_t *pid) {
-    for (uint32_t c = 0; c < registry.containers_count; c++) {
-        ushield_container_t *container = registry.containers[c];
-        if (!container)
+int ushield_process_find_idx_locked(pid_t vpid, uint32_t *bid, uint32_t *pid) {
+    for (uint32_t b = 0; b < registry.boxes_count; b++) {
+        ushield_box_t *box = registry.boxes[b];
+        if (!box)
             continue;
-        for (uint32_t p = 0; p < container->processes_count; p++) {
-            ushield_process_t *process = container->processes[p];
+        for (uint32_t p = 0; p < box->processes_count; p++) {
+            ushield_process_t *process = box->processes[p];
             if (process && process->pid == vpid) {
-                *cid = c;
+                *bid = b;
                 *pid = p;
                 return 0;
             }
@@ -38,28 +38,28 @@ int ushield_process_find_idx_locked(pid_t vpid, uint32_t *cid, uint32_t *pid) {
     return -ESRCH;
 }
 
-int ushield_process_find_idx(pid_t vpid, uint32_t *cid, uint32_t *pid) {
+int ushield_process_find_idx(pid_t vpid, uint32_t *bid, uint32_t *pid) {
     unsigned long flags;
     int status;
 
     spin_lock_irqsave(&registry.lock, flags);
-    status = ushield_process_find_idx_locked(vpid, cid, pid);
+    status = ushield_process_find_idx_locked(vpid, bid, pid);
     spin_unlock_irqrestore(&registry.lock, flags);
     return status;
 }
 
-/* Return the process for (cid, pid), or NULL. Caller holds registry.lock. */
-static inline ushield_process_t *process_locked(uint32_t cid, uint32_t pid) {
-    if (cid >= registry.containers_count || !registry.containers[cid])
+/* Return the process for (bid, pid), or NULL. Caller holds registry.lock. */
+static inline ushield_process_t *process_locked(uint32_t bid, uint32_t pid) {
+    if (bid >= registry.boxes_count || !registry.boxes[bid])
         return NULL;
-    ushield_container_t *container = registry.containers[cid];
-    if (pid >= container->processes_count)
+    ushield_box_t *box = registry.boxes[bid];
+    if (pid >= box->processes_count)
         return NULL;
-    return container->processes[pid];
+    return box->processes[pid];
 }
 
-static inline void deny_process(uint32_t cid, uint32_t pid, const char *verb) {
-    ushield_produce_event_alarm(cid, pid, "%s denied on process %u/%u\n", verb, cid, pid);
+static inline void deny_process(uint32_t bid, uint32_t pid, const char *verb) {
+    ushield_produce_event_alarm(bid, pid, "%s denied on process %u/%u\n", verb, bid, pid);
 }
 
 /* Deliver a signal to a host pid, holding no locks. */
@@ -92,143 +92,167 @@ int ushield_resume_process(pid_t pid) {
     return ushield_signal_pid(pid, SIGCONT);
 }
 
-int ushield_process_apply_rules(uint32_t cid, uint32_t pid) {
-    (void)cid;
-    (void)pid;
-    return 0;
+/*
+ * Collect the process graph rooted at `root_pid` (the process plus every
+ * descendant), bounded by `max`. Runs under the caller's RCU read lock; it
+ * walks `real_parent` upward from each task, which is RCU-safe, instead of
+ * touching the tasklist lock. Returns the number of pids written.
+ */
+static uint32_t seal_collect(int32_t root_pid, uint64_t root_start, int32_t *pids, uint32_t max) {
+    struct task_struct *t;
+    uint32_t n = 0;
+
+    for_each_process(t) {
+        struct task_struct *p = t;
+        unsigned int guard = 0;
+        while (p && p->pid != 0 && guard++ < 65536) {
+            if (p->pid == root_pid && p->start_time == root_start) {
+                if (n < max)
+                    pids[n++] = t->pid;
+                break;
+            }
+            p = rcu_dereference(p->real_parent);
+        }
+    }
+    return n;
 }
 
 /*
- * Add a process rule.
- * Security: requires CONFIGURE on the process.
+ * Seal a host process and its entire process graph into a box.
+ * Security: requires EXEC on the box (owner, grant, or supervisor). Sealing a
+ * pid other than the caller additionally requires authority over it: the caller
+ * must be root, the supervisor, or share the target's uid, so nobody can
+ * conscript a process they do not own. Every descendant is sealed with it, so
+ * a workload cannot leave part of itself outside the box. The process inherits
+ * nothing implicitly: its ACL set starts empty and its owner is the caller.
  */
-int ushield_process_configure_rule_add(uint32_t cid, uint32_t pid, uint32_t rule_id,
-                                       ushield_rule_t *rule) {
+int ushield_process_seal(const ushield_seal_request_t *req) {
+    int32_t root_pid;
+    int32_t pids[USHIELD_MAX_CHILDREN];
+    uint32_t npids = 0;
+    ushield_process_t **newp = NULL;
     unsigned long flags;
-    ushield_process_t *process;
-    ushield_rule_t *copy;
-    int rc;
+    ushield_box_t *box;
+    uint32_t first_id = 0;
+    int rc = 0;
 
-    if (!rule)
+    if (!req)
         return -EINVAL;
+    root_pid = req->pid ? req->pid : current->pid;
 
-    copy = kmemdup(rule, sizeof(*rule), GFP_KERNEL);
-    if (!copy)
+    rcu_read_lock();
+    {
+        struct task_struct *root = pid_task(find_vpid(root_pid), PIDTYPE_PID);
+        if (!root) {
+            rcu_read_unlock();
+            return -ESRCH;
+        }
+        if (root_pid != current->pid && !ushield_is_supervisor_current() &&
+            current_cred()->uid.val != 0 &&
+            __task_cred(root)->uid.val != current_cred()->uid.val) {
+            rcu_read_unlock();
+            ushield_produce_event_alarm_permd(req->box, 0, "seal pid %d by pid %d\n", root_pid, cp);
+            return -EPERM;
+        }
+        npids = seal_collect(root_pid, root->start_time, pids, USHIELD_MAX_CHILDREN);
+    }
+    rcu_read_unlock();
+
+    if (npids == 0)
+        return -ESRCH;
+
+    /* Allocate on the heap (a 2 KB stack array trips -Wframe-larger-than) and
+     * before taking the spinlock, since GFP_KERNEL may sleep. */
+    newp = kcalloc(npids, sizeof(*newp), GFP_KERNEL);
+    if (!newp)
         return -ENOMEM;
+    for (uint32_t i = 0; i < npids; i++) {
+        newp[i] = kzalloc(sizeof(*newp[i]), GFP_KERNEL);
+        if (!newp[i]) {
+            rc = -ENOMEM;
+            goto free_all;
+        }
+    }
 
     spin_lock_irqsave(&registry.lock, flags);
-    process = process_locked(cid, pid);
-    if (!process) {
+    box = (req->box < registry.boxes_count) ? registry.boxes[req->box] : NULL;
+    if (!box) {
         spin_unlock_irqrestore(&registry.lock, flags);
-        kfree(copy);
-        return -ESRCH;
+        rc = -ESRCH;
+        goto free_all;
     }
-    rc = ushield_authorize(&process->authz, USHIELD_PERM_CONFIGURE);
-    spin_unlock_irqrestore(&registry.lock, flags);
+    rc = ushield_authorize(&box->authz, USHIELD_PERM_EXEC);
     if (rc < 0) {
-        kfree(copy);
-        deny_process(cid, pid, "configure");
-        return rc;
+        spin_unlock_irqrestore(&registry.lock, flags);
+        deny_process(req->box, 0, "seal");
+        goto free_all;
     }
 
-    rc = ushield_rule_add(rule_id, &process->rules_count, process->rules, copy);
-    if (rc < 0)
-        kfree(copy);
+    for (uint32_t i = 0; i < npids; i++) {
+        ushield_process_t *process = newp[i];
+        bool dup = false;
+
+        if (box->processes_count >= USHIELD_MAX_CHILDREN) {
+            kfree(process);
+            newp[i] = NULL;
+            continue;
+        }
+        for (uint32_t j = 0; j < box->processes_count; j++) {
+            if (box->processes[j] && box->processes[j]->pid == pids[i]) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) {
+            kfree(process);
+            newp[i] = NULL;
+            continue;
+        }
+        newp[i] = NULL; /* now owned by the box */
+        process->id = box->processes_count;
+        process->pid = pids[i];
+        process->authz.owner = ushield_principal_current_user();
+        process->authz.base_mask = 0;
+        process->info.active = true;
+        process->info.created_ns = ktime_get_ns();
+        process->info.start_ns = process->info.created_ns;
+        if (i == 0 && req->binary_path[0] != '\0')
+            strscpy(process->binary_path, req->binary_path, sizeof(process->binary_path));
+        if (i == 0) {
+            uint32_t k = 0;
+            for (uint32_t m = 1; m < npids && k < USHIELD_MAX_CHILDREN; m++)
+                process->children_pids[k++] = pids[m];
+            process->children_count = k;
+        }
+        box->processes[box->processes_count++] = process;
+        if (first_id == 0)
+            first_id = process->id + 1; /* 1-based so 0 can mean "none" */
+    }
+    spin_unlock_irqrestore(&registry.lock, flags);
+
+    ushield_produce_event_process(USEP_(SEAL), req->box, first_id ? first_id - 1 : 0,
+                                  "sealed pid %d and its graph (%u processes)\n", root_pid, npids);
+    kfree(newp);
+    return first_id ? (int)(first_id - 1) : -ESRCH;
+
+free_all:
+    for (uint32_t i = 0; i < npids; i++)
+        kfree(newp[i]);
+    kfree(newp);
     return rc;
-}
-
-/*
- * Delete a process rule.
- * Security: requires CONFIGURE on the process.
- */
-int ushield_process_configure_rule_del(uint32_t cid, uint32_t pid, uint32_t rule_id) {
-    unsigned long flags;
-    ushield_process_t *process;
-    int rc;
-
-    spin_lock_irqsave(&registry.lock, flags);
-    process = process_locked(cid, pid);
-    if (!process) {
-        spin_unlock_irqrestore(&registry.lock, flags);
-        return -ESRCH;
-    }
-    rc = ushield_authorize(&process->authz, USHIELD_PERM_CONFIGURE);
-    spin_unlock_irqrestore(&registry.lock, flags);
-    if (rc < 0) {
-        deny_process(cid, pid, "configure");
-        return rc;
-    }
-    return ushield_rule_del(rule_id, &process->rules_count, process->rules);
-}
-
-/*
- * Register a host process into a container.
- * Security: requires EXEC on the container, so an owner or a grantee may seal
- * a process but nobody else. The process inherits nothing implicitly: its own
- * ACL set starts empty and its owner is the registering user.
- */
-int ushield_process_register(uint32_t cid, int32_t host_pid, const char *binary_path) {
-    unsigned long flags;
-    ushield_container_t *container;
-    ushield_process_t *process;
-    int rc;
-
-    if (host_pid == 0)
-        host_pid = current->pid;
-
-    spin_lock_irqsave(&registry.lock, flags);
-    container = (cid < registry.containers_count) ? registry.containers[cid] : NULL;
-    if (!container) {
-        spin_unlock_irqrestore(&registry.lock, flags);
-        return -ESRCH;
-    }
-    rc = ushield_authorize(&container->authz, USHIELD_PERM_EXEC);
-    if (rc < 0) {
-        spin_unlock_irqrestore(&registry.lock, flags);
-        deny_process(cid, 0, "register");
-        return rc;
-    }
-    if (container->processes_count >= USHIELD_MAX_CHILDREN) {
-        spin_unlock_irqrestore(&registry.lock, flags);
-        return -ENOMEM;
-    }
-    process = kzalloc(sizeof(*process), GFP_KERNEL);
-    if (!process) {
-        spin_unlock_irqrestore(&registry.lock, flags);
-        return -ENOMEM;
-    }
-    process->id = container->processes_count;
-    process->pid = host_pid;
-    process->authz.owner = ushield_principal_current_user();
-    process->authz.base_mask = 0;
-    process->info.active = true;
-    process->info.created_ns = ktime_get_ns();
-    process->info.start_ns = process->info.created_ns;
-    if (binary_path && binary_path[0] != '\0')
-        strscpy(process->binary_path, binary_path, sizeof(process->binary_path));
-    container->processes[container->processes_count++] = process;
-    spin_unlock_irqrestore(&registry.lock, flags);
-
-    ushield_produce_event_process(USEP_(SEAL), cid, process->id, "pid %d sealed as '%s'\n", host_pid,
-                                  process->binary_path);
-    return (int)process->id;
-}
-
-int ushield_process_create(uint32_t cid, uint32_t pid) {
-    return ushield_process_register(cid, (int32_t)pid, NULL);
 }
 
 /*
  * Start a process.
  * Security: requires START on the process.
  */
-int ushield_process_start(uint32_t cid, uint32_t pid) {
+int ushield_process_start(uint32_t bid, uint32_t pid) {
     unsigned long flags;
     ushield_process_t *process;
     int rc;
 
     spin_lock_irqsave(&registry.lock, flags);
-    process = process_locked(cid, pid);
+    process = process_locked(bid, pid);
     if (!process) {
         spin_unlock_irqrestore(&registry.lock, flags);
         return -ESRCH;
@@ -236,7 +260,7 @@ int ushield_process_start(uint32_t cid, uint32_t pid) {
     rc = ushield_authorize(&process->authz, USHIELD_PERM_START);
     if (rc < 0) {
         spin_unlock_irqrestore(&registry.lock, flags);
-        deny_process(cid, pid, "start");
+        deny_process(bid, pid, "start");
         return rc;
     }
     if (!process->info.active) {
@@ -253,14 +277,14 @@ int ushield_process_start(uint32_t cid, uint32_t pid) {
  * Pause a process with SIGSTOP.
  * Security: requires PAUSE on the process.
  */
-int ushield_process_pause(uint32_t cid, uint32_t pid) {
+int ushield_process_pause(uint32_t bid, uint32_t pid) {
     unsigned long flags;
     ushield_process_t *process;
     pid_t host_pid;
     int rc;
 
     spin_lock_irqsave(&registry.lock, flags);
-    process = process_locked(cid, pid);
+    process = process_locked(bid, pid);
     if (!process) {
         spin_unlock_irqrestore(&registry.lock, flags);
         return -ESRCH;
@@ -268,7 +292,7 @@ int ushield_process_pause(uint32_t cid, uint32_t pid) {
     rc = ushield_authorize(&process->authz, USHIELD_PERM_PAUSE);
     if (rc < 0) {
         spin_unlock_irqrestore(&registry.lock, flags);
-        deny_process(cid, pid, "pause");
+        deny_process(bid, pid, "pause");
         return rc;
     }
     host_pid = process->pid;
@@ -279,14 +303,14 @@ int ushield_process_pause(uint32_t cid, uint32_t pid) {
         return rc;
 
     spin_lock_irqsave(&registry.lock, flags);
-    process = process_locked(cid, pid);
+    process = process_locked(bid, pid);
     if (process) {
         process->info.active = false;
         process->info.stop_ns = ktime_get_ns();
     }
     spin_unlock_irqrestore(&registry.lock, flags);
 
-    ushield_produce_event_process(USEP_(PAUSE), cid, pid, "pid %d paused\n", (int)host_pid);
+    ushield_produce_event_process(USEP_(PAUSE), bid, pid, "pid %d paused\n", (int)host_pid);
     return 0;
 }
 
@@ -294,13 +318,13 @@ int ushield_process_pause(uint32_t cid, uint32_t pid) {
  * Stop a process (marks it inactive).
  * Security: requires STOP on the process.
  */
-int ushield_process_stop(uint32_t cid, uint32_t pid) {
+int ushield_process_stop(uint32_t bid, uint32_t pid) {
     unsigned long flags;
     ushield_process_t *process;
     int rc;
 
     spin_lock_irqsave(&registry.lock, flags);
-    process = process_locked(cid, pid);
+    process = process_locked(bid, pid);
     if (!process) {
         spin_unlock_irqrestore(&registry.lock, flags);
         return -ESRCH;
@@ -308,14 +332,14 @@ int ushield_process_stop(uint32_t cid, uint32_t pid) {
     rc = ushield_authorize(&process->authz, USHIELD_PERM_STOP);
     if (rc < 0) {
         spin_unlock_irqrestore(&registry.lock, flags);
-        deny_process(cid, pid, "stop");
+        deny_process(bid, pid, "stop");
         return rc;
     }
     process->info.active = false;
     process->info.stop_ns = ktime_get_ns();
     spin_unlock_irqrestore(&registry.lock, flags);
 
-    ushield_produce_event_process(USEP_(STOP), cid, pid, "process stopped\n");
+    ushield_produce_event_process(USEP_(STOP), bid, pid, "process stopped\n");
     return 0;
 }
 
@@ -323,13 +347,13 @@ int ushield_process_stop(uint32_t cid, uint32_t pid) {
  * Dump process state. TODO: copy memory maps / fd table out.
  * Security: requires DUMP on the process.
  */
-int ushield_process_dump(uint32_t cid, uint32_t pid) {
+int ushield_process_dump(uint32_t bid, uint32_t pid) {
     unsigned long flags;
     ushield_process_t *process;
     int rc;
 
     spin_lock_irqsave(&registry.lock, flags);
-    process = process_locked(cid, pid);
+    process = process_locked(bid, pid);
     if (!process) {
         spin_unlock_irqrestore(&registry.lock, flags);
         return -ESRCH;
@@ -337,6 +361,6 @@ int ushield_process_dump(uint32_t cid, uint32_t pid) {
     rc = ushield_authorize(&process->authz, USHIELD_PERM_DUMP);
     spin_unlock_irqrestore(&registry.lock, flags);
     if (rc < 0)
-        deny_process(cid, pid, "dump");
+        deny_process(bid, pid, "dump");
     return rc;
 }

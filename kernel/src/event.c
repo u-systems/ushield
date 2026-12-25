@@ -10,7 +10,7 @@
  * the consumer owns `tail`, and the payload slot is written before `head` is
  * published (smp_wmb), exactly like the Linux trace ring.
  */
-void ushield_produce_event(ushield_event_type_t event_type, uint32_t cid, uint32_t pid,
+void ushield_produce_event(ushield_event_type_t event_type, uint32_t box, uint32_t pid,
                            int32_t actor_pid, uint32_t actor_uid, uint32_t syscall_nr,
                            uint32_t action, int32_t result, const char *message) {
     if (!ring_buf)
@@ -21,7 +21,7 @@ void ushield_produce_event(ushield_event_type_t event_type, uint32_t cid, uint32
 
     ev->timestamp_ns = ktime_get_ns();
     ev->event_type = event_type;
-    ev->cid = cid;
+    ev->box = box;
     ev->pid = pid;
     ev->actor_pid = actor_pid;
     ev->actor_uid = actor_uid;
@@ -34,7 +34,7 @@ void ushield_produce_event(ushield_event_type_t event_type, uint32_t cid, uint32
     ring_buf->head++;
 }
 
-void ushield_produce_event_fmt(ushield_event_type_t event_type, uint32_t cid, uint32_t pid,
+void ushield_produce_event_fmt(ushield_event_type_t event_type, uint32_t box, uint32_t pid,
                                int32_t actor_pid, uint32_t actor_uid, const char *fmt, ...) {
     char msg[USHIELD_EVENT_MESSAGE_SIZE];
     va_list args;
@@ -43,5 +43,5 @@ void ushield_produce_event_fmt(ushield_event_type_t event_type, uint32_t cid, ui
     vsnprintf(msg, sizeof(msg), fmt, args);
     va_end(args);
 
-    ushield_produce_event(event_type, cid, pid, actor_pid, actor_uid, 0, 0, 0, msg);
+    ushield_produce_event(event_type, box, pid, actor_pid, actor_uid, 0, 0, 0, msg);
 }
