@@ -15,9 +15,8 @@
 #include <linux/types.h>
 #include <linux/uaccess.h>
 
-#include "../include/container.h"
+#include "../include/box.h"
 #include "../include/event.h"
-#include "../include/group.h"
 #include "../include/internals.h"
 #include "../include/privilege.h"
 #include "../include/process.h"
@@ -25,7 +24,7 @@
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("tralsesec");
 MODULE_DESCRIPTION("uShield Ring 0 sandbox & telemetry module");
-MODULE_VERSION("0.3.0");
+MODULE_VERSION("0.4.0");
 
 /* Shared symbols, defined once here and referenced by the other TUs. */
 struct ushield_registry registry;
@@ -243,11 +242,11 @@ static int ushield_release(struct inode *inode, struct file *file) {
     uint32_t count;
 
     spin_lock(&registry.lock);
-    count = registry.containers_count;
+    count = registry.boxes_count;
     spin_unlock(&registry.lock);
 
     for (uint32_t i = 0; i < count; i++)
-        ushield_container_stop(i);
+        ushield_box_freeze(i);
 
     ushield_produce_event_req(USHIELD_EVENT_REQ_CLOSE_DEVICE, "device closed by pid %d\n", cp);
     return 0;
@@ -333,35 +332,6 @@ static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg
         return rc;
     }
 
-    case USHIELD_IOC_SUPERVISOR_ACL_ADD:
-    case USHIELD_IOC_SUPERVISOR_ACL_DEL: {
-        ushield_acl_request_t req;
-        unsigned long flags;
-        int rc;
-
-        /* Security: root or the current supervisor manages who may change the
-         * password (the ACL entry is what later gates SET_PASSWORD). */
-        if (current_cred()->uid.val != 0 && !ushield_is_supervisor_current())
-            return -EPERM;
-        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
-            return -EFAULT;
-
-        spin_lock_irqsave(&registry.lock, flags);
-        if (cmd == USHIELD_IOC_SUPERVISOR_ACL_ADD)
-            rc = ushield_acl_set(&registry.supervisor_acl, &req.entry);
-        else
-            rc = ushield_acl_del(&registry.supervisor_acl, &req.entry.principal);
-        spin_unlock_irqrestore(&registry.lock, flags);
-
-        if (rc == 0)
-            ushield_produce_event_sys(USUP_(SET_PASSWORD),
-                                      "supervisor acl %s (kind %u id %u perms 0x%04x)\n",
-                                      cmd == USHIELD_IOC_SUPERVISOR_ACL_ADD ? "add" : "del",
-                                      req.entry.principal.kind, req.entry.principal.id,
-                                      req.entry.perms);
-        return rc;
-    }
-
     case USHIELD_IOC_UNREGISTER_SUPERVISOR: {
         unsigned long flags;
 
@@ -376,11 +346,12 @@ static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg
         return 0;
     }
 
-    case USHIELD_IOC_SEAL_SELF: {
-        uint32_t cid;
-        if (copy_from_user(&cid, (uint32_t __user *)arg, sizeof(cid)))
+    case USHIELD_IOC_SEAL: {
+        ushield_seal_request_t req;
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
             return -EFAULT;
-        return ushield_container_self_seal(cid);
+        req.binary_path[USHIELD_MAX_PATH - 1] = '\0';
+        return ushield_process_seal(&req);
     }
 
     case USHIELD_IOC_REGISTER_TARGET: {
@@ -438,30 +409,34 @@ static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg
         return target_rule_patch(&patch);
     }
 
-    case USHIELD_IOC_CONTAINER_CREATE: {
-        ushield_container_spec_t spec;
+    case USHIELD_IOC_BOX_BUILD: {
+        ushield_box_spec_t spec;
         if (copy_from_user(&spec, (void __user *)arg, sizeof(spec)))
             return -EFAULT;
-        return ushield_container_create(&spec);
+        return ushield_box_build(&spec);
     }
 
-    case USHIELD_IOC_CONTAINER_START:
-    case USHIELD_IOC_CONTAINER_PAUSE:
-    case USHIELD_IOC_CONTAINER_STOP:
-    case USHIELD_IOC_CONTAINER_DELETE: {
-        uint32_t cid;
-        if (copy_from_user(&cid, (uint32_t __user *)arg, sizeof(cid)))
+    case USHIELD_IOC_BOX_DESTROY:
+    case USHIELD_IOC_BOX_FREEZE:
+    case USHIELD_IOC_BOX_THAW: {
+        uint32_t bid;
+        if (copy_from_user(&bid, (uint32_t __user *)arg, sizeof(bid)))
             return -EFAULT;
         switch (cmd) {
-        case USHIELD_IOC_CONTAINER_START:
-            return ushield_container_start(cid);
-        case USHIELD_IOC_CONTAINER_PAUSE:
-            return ushield_container_pause(cid);
-        case USHIELD_IOC_CONTAINER_STOP:
-            return ushield_container_stop(cid);
+        case USHIELD_IOC_BOX_DESTROY:
+            return ushield_box_destroy(bid);
+        case USHIELD_IOC_BOX_FREEZE:
+            return ushield_box_freeze(bid);
         default:
-            return ushield_container_delete(cid);
+            return ushield_box_thaw(bid);
         }
+    }
+
+    case USHIELD_IOC_BOX_DUMP: {
+        ushield_dump_request_t req;
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+            return -EFAULT;
+        return ushield_box_dump(&req);
     }
 
     case USHIELD_IOC_PROCESS_START:
@@ -472,26 +447,41 @@ static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg
             return -EFAULT;
         switch (cmd) {
         case USHIELD_IOC_PROCESS_START:
-            return ushield_process_start(target.cid, target.pid);
+            return ushield_process_start(target.box, target.pid);
         case USHIELD_IOC_PROCESS_PAUSE:
-            return ushield_process_pause(target.cid, target.pid);
+            return ushield_process_pause(target.box, target.pid);
         default:
-            return ushield_process_stop(target.cid, target.pid);
+            return ushield_process_stop(target.box, target.pid);
         }
     }
 
-    case USHIELD_IOC_ACL_ADD: {
+    case USHIELD_IOC_ACL: {
         ushield_acl_request_t req;
         if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
             return -EFAULT;
-        return ushield_container_acl_add(req.cid, &req.entry);
+        return ushield_acl_apply(&req);
     }
 
-    case USHIELD_IOC_ACL_DEL: {
-        ushield_acl_request_t req;
+    case USHIELD_IOC_RULE: {
+        ushield_rule_request_t *req = kmalloc(sizeof(*req), GFP_KERNEL);
+        int rc;
+        if (!req)
+            return -ENOMEM;
+        if (copy_from_user(req, (void __user *)arg, sizeof(*req))) {
+            kfree(req);
+            return -EFAULT;
+        }
+        rc = ushield_rule_apply(req);
+        kfree(req);
+        return rc;
+    }
+
+    case USHIELD_IOC_RESOLVE: {
+        ushield_resolve_request_t req;
         if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
             return -EFAULT;
-        return ushield_container_acl_del(req.cid, &req.entry.principal);
+        req.match_path[USHIELD_MAX_PATH - 1] = '\0';
+        return ushield_resolve_action(&req);
     }
 
     case USHIELD_IOC_POLICY_SET: {
@@ -525,35 +515,19 @@ static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg
         return copy_to_user((void __user *)arg, &policy, sizeof(policy)) ? -EFAULT : 0;
     }
 
-    case USHIELD_IOC_GROUP_ADD: {
-        ushield_group_t *group = kmalloc(sizeof(*group), GFP_KERNEL);
-        int rc;
-        if (!group)
-            return -ENOMEM;
-        if (copy_from_user(group, (void __user *)arg, sizeof(*group))) {
-            kfree(group);
-            return -EFAULT;
-        }
-        group->name[USHIELD_GROUP_NAME_MAX - 1] = '\0';
-        rc = ushield_group_add(group);
-        kfree(group);
-        return rc;
-    }
-
-    case USHIELD_IOC_GROUP_DEL: {
-        char name[USHIELD_GROUP_NAME_MAX];
-        if (copy_from_user(name, (void __user *)arg, sizeof(name)))
-            return -EFAULT;
-        name[USHIELD_GROUP_NAME_MAX - 1] = '\0';
-        return ushield_group_del(name);
-    }
-
-    case USHIELD_IOC_REGISTER_PROCESS: {
-        ushield_process_request_t req;
+    case USHIELD_IOC_BOX_MEMBER_ADD: {
+        ushield_member_request_t req;
         if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
             return -EFAULT;
-        req.binary_path[USHIELD_MAX_PATH - 1] = '\0';
-        return ushield_process_register(req.cid, req.pid, req.binary_path);
+        req.member.path[USHIELD_MAX_PATH - 1] = '\0';
+        return ushield_box_member_add(&req);
+    }
+
+    case USHIELD_IOC_BOX_MEMBER_DEL: {
+        ushield_member_request_t req;
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+            return -EFAULT;
+        return ushield_box_member_del(&req);
     }
 
     case USHIELD_IOC_PROCESS_CREATE:
@@ -613,7 +587,7 @@ static int __init ushield_init(void) {
 
     spin_lock_init(&registry.lock);
     registry.supervisor = ushield_principal_uid(0);
-    registry.containers_count = 0;
+    registry.boxes_count = 0;
     registry.rule_count = 0;
     ushield_policy_reset();
     registry.supervisor_acl.owner = ushield_principal_uid(0); /* root owns the role */
@@ -680,8 +654,12 @@ static void __exit ushield_exit(void) {
     }
     registry.rule_count = 0;
 
-    while (registry.containers_count > 0)
-        ushield_container_delete(registry.containers_count - 1);
+    for (uint32_t i = 0; i < registry.supervisor_rule_count; i++)
+        kfree(registry.supervisor_rules[i]);
+    registry.supervisor_rule_count = 0;
+
+    while (registry.boxes_count > 0)
+        ushield_box_destroy(registry.boxes_count - 1);
 
     device_destroy(ushield_class, ushield_dev);
     class_destroy(ushield_class);

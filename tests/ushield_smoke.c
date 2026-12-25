@@ -43,13 +43,13 @@ static void dump_events(const struct ushield_ring_buffer *ring) {
     printf("  telemetry: %u event(s)\n", ring->head - ring->tail);
     for (uint32_t i = ring->tail; i != ring->head; i++) {
         const struct ushield_event *ev = &ring->events[i & (USHIELD_RING_CAPACITY - 1)];
-        printf("    type=%-3u cid=%u pid=%u  %s\n", ev->event_type, ev->cid, ev->pid, ev->message);
+        printf("    type=%-3u box=%u pid=%u  %s\n", ev->event_type, ev->box, ev->pid, ev->message);
     }
 }
 
-/* Fork a child at `uid` and return its CONTAINER_START exit code:
+/* Fork a child at `uid` and return its BOX_FREEZE exit code:
  * 0 = allowed, 1 = denied, other = setup error. */
-static int child_try_start(int cid, uid_t uid) {
+static int child_try_freeze(int bid, uid_t uid) {
     pid_t pid = fork();
     if (pid < 0)
         return -1;
@@ -59,7 +59,7 @@ static int child_try_start(int cid, uid_t uid) {
         int fd = open("/dev/" USHIELD_DEVICE_NAME, O_RDWR);
         if (fd < 0)
             _exit(3);
-        long rc = ioctl(fd, USHIELD_IOC_CONTAINER_START, &cid);
+        long rc = ioctl(fd, USHIELD_IOC_BOX_FREEZE, &bid);
         close(fd);
         _exit(rc == 0 ? 0 : 1);
     }
@@ -130,8 +130,9 @@ static int child_change_password(uid_t uid, const char *oldpw, const char *newpw
 }
 
 
-/* Fork a child at `uid` that tries to GROUP_ADD `name`. 0 = allowed, 1 = denied. */
-static int child_group_add(uid_t uid, const char *name) {
+/* Fork a child at `uid` that tries to add a member to box `bid`.
+ * 0 = allowed, 1 = denied. */
+static int child_box_member_add(uid_t uid, int bid) {
     pid_t pid = fork();
     if (pid < 0)
         return -1;
@@ -141,11 +142,10 @@ static int child_group_add(uid_t uid, const char *name) {
         int fd = open("/dev/" USHIELD_DEVICE_NAME, O_RDWR);
         if (fd < 0)
             _exit(3);
-        ushield_group_t g = {0};
-        snprintf(g.name, sizeof(g.name), "%s", name);
-        g.member_count = 1;
-        g.members[0].kind = USHIELD_MEMBER_ANY;
-        long rc = ioctl(fd, USHIELD_IOC_GROUP_ADD, &g);
+        ushield_member_request_t r = {.box = (uint32_t)bid};
+        r.member.kind = USHIELD_MEMBER_UID;
+        r.member.id = 0;
+        long rc = ioctl(fd, USHIELD_IOC_BOX_MEMBER_ADD, &r);
         close(fd);
         _exit(rc == 0 ? 0 : 1);
     }
@@ -185,26 +185,30 @@ int main(void) {
     else
         skip("REGISTER_SUPERVISOR");
 
-    int cid = ioctl(fd, USHIELD_IOC_CONTAINER_CREATE,
-                    &(ushield_container_spec_t){.permissions = USHIELD_PERM_ADMIN,
-                                                .base_template = USHIELD_BASE_MINIMAL});
-    check("CONTAINER_CREATE (owner)", cid >= 0);
+    int bid = ioctl(fd, USHIELD_IOC_BOX_BUILD,
+                    &(ushield_box_spec_t){.permissions = USHIELD_PERM_ADMIN,
+                                          .base_template = USHIELD_BASE_MINIMAL});
+    check("BOX_BUILD (owner)", bid >= 0);
 
-    if (cid >= 0 && root) {
+    if (bid >= 0 && root) {
         /* A dropped-privilege child is not the owner and has no grant: denied. */
-        check("ACL deny: foreign uid cannot START", child_try_start(cid, 65534) == 1);
+        check("ACL deny: foreign uid cannot FREEZE", child_try_freeze(bid, 65534) == 1);
 
-        ushield_acl_request_t grant = {.cid = (uint32_t)cid,
+        ushield_acl_request_t grant = {.target = USHIELD_ACL_TARGET_BOX,
+                                       .op = USHIELD_ACL_OP_SET,
+                                       .box = (uint32_t)bid,
                                        .entry = {.principal = {.kind = USHIELD_PRINCIPAL_UID,
                                                                .id = 65534},
-                                                 .perms = USHIELD_PERM_OBSERVER | USHIELD_PERM_START}};
-        check("ACL_ADD (grant START to uid 65534)", ioctl(fd, USHIELD_IOC_ACL_ADD, &grant) == 0);
-        check("ACL allow: granted uid can START", child_try_start(cid, 65534) == 0);
+                                                 .perms = USHIELD_PERM_OBSERVER | USHIELD_PERM_PAUSE}};
+        check("ACL set (grant PAUSE to uid 65534)", ioctl(fd, USHIELD_IOC_ACL, &grant) == 0);
+        check("ACL allow: granted uid can FREEZE", child_try_freeze(bid, 65534) == 0);
 
-        ushield_acl_request_t revoke = {.cid = (uint32_t)cid,
+        ushield_acl_request_t revoke = {.target = USHIELD_ACL_TARGET_BOX,
+                                        .op = USHIELD_ACL_OP_DEL,
+                                        .box = (uint32_t)bid,
                                         .entry = {.principal = {.kind = USHIELD_PRINCIPAL_UID,
                                                                 .id = 65534}}};
-        check("ACL_DEL", ioctl(fd, USHIELD_IOC_ACL_DEL, &revoke) == 0);
+        check("ACL del", ioctl(fd, USHIELD_IOC_ACL, &revoke) == 0);
 
         /* Password auth: a non-root process needs the password. */
         ushield_password_t pw = {0};
@@ -220,29 +224,33 @@ int main(void) {
         check("rotate denied without PASSWD", child_change_password(65534, "hunter2", "newpass") == 1);
         check("REGISTER_SUPERVISOR (root, back)", register_supervisor(fd, NULL) == 0);
 
-        /* Grant PASSWD, then a supervisor may rotate it. */
-        ushield_acl_request_t sp = {.entry = {.principal = {.kind = USHIELD_PRINCIPAL_UID,
+        /* Grant PASSWD on the supervisor role, then a supervisor may rotate it. */
+        ushield_acl_request_t sp = {.target = USHIELD_ACL_TARGET_SUPERVISOR,
+                                    .op = USHIELD_ACL_OP_SET,
+                                    .entry = {.principal = {.kind = USHIELD_PRINCIPAL_UID,
                                                             .id = 65534},
                                               .perms = USHIELD_PERM_PASSWD}};
-        check("SUPERVISOR_ACL_ADD (grant PASSWD)", ioctl(fd, USHIELD_IOC_SUPERVISOR_ACL_ADD, &sp) == 0);
+        check("ACL set (PASSWD on supervisor)", ioctl(fd, USHIELD_IOC_ACL, &sp) == 0);
         check("UNREGISTER_SUPERVISOR (rotate)", ioctl(fd, USHIELD_IOC_UNREGISTER_SUPERVISOR) == 0);
         check("supervisor rotates password", child_change_password(65534, "hunter2", "newpass") == 0);
         check("old password now denied", child_try_register(fd, 65534, "hunter2") == 1);
         check("new password allowed", child_try_register(fd, 65534, "newpass") == 0);
 
         check("REGISTER_SUPERVISOR (root, back again)", register_supervisor(fd, NULL) == 0);
-        ushield_acl_request_t rev = {.entry = {.principal = {.kind = USHIELD_PRINCIPAL_UID,
+        ushield_acl_request_t rev = {.target = USHIELD_ACL_TARGET_SUPERVISOR,
+                                     .op = USHIELD_ACL_OP_DEL,
+                                     .entry = {.principal = {.kind = USHIELD_PRINCIPAL_UID,
                                                              .id = 65534}}};
-        ioctl(fd, USHIELD_IOC_SUPERVISOR_ACL_DEL, &rev);
+        ioctl(fd, USHIELD_IOC_ACL, &rev);
         ushield_password_t clear = {0};
         ioctl(fd, USHIELD_IOC_SET_PASSWORD, &clear);
-    } else if (cid >= 0) {
+    } else if (bid >= 0) {
         skip("ACL deny/allow with a foreign uid");
     }
 
-    if (cid >= 0) {
-        check("CONTAINER_START (owner)", ioctl(fd, USHIELD_IOC_CONTAINER_START, &cid) == 0);
-        check("CONTAINER_STOP (owner)", ioctl(fd, USHIELD_IOC_CONTAINER_STOP, &cid) == 0);
+    if (bid >= 0) {
+        check("BOX_FREEZE (owner)", ioctl(fd, USHIELD_IOC_BOX_FREEZE, &bid) == 0);
+        check("BOX_THAW (owner)", ioctl(fd, USHIELD_IOC_BOX_THAW, &bid) == 0);
     }
 
     ushield_target_config_t cfg = {0};
@@ -251,19 +259,19 @@ int main(void) {
     cfg.default_perm_mask = USHIELD_PERM_READ | USHIELD_PERM_EXEC;
     check("REGISTER_TARGET (policy allows)", ioctl(fd, USHIELD_IOC_REGISTER_TARGET, &cfg) == 0);
 
-    /* Groups: any principal may create and own a named group. */
-    ushield_group_t grp = {0};
-    snprintf(grp.name, sizeof(grp.name), "smoke-team");
-    grp.member_count = 1;
-    grp.members[0].kind = USHIELD_MEMBER_UID;
-    grp.members[0].id = (uint32_t)getuid();
-    check("GROUP_ADD (owner)", ioctl(fd, USHIELD_IOC_GROUP_ADD, &grp) == 0);
-    if (root) {
-        check("GROUP_ADD by foreign uid denied", child_group_add(65534, "smoke-team") == 1);
-    } else {
-        skip("GROUP_ADD by foreign uid (needs root)");
+    /* Membership: the box owner may add and remove members. */
+    if (bid >= 0) {
+        ushield_member_request_t mreq = {.box = (uint32_t)bid};
+        mreq.member.kind = USHIELD_MEMBER_UID;
+        mreq.member.id = (uint32_t)getuid();
+        check("BOX_MEMBER_ADD (owner)", ioctl(fd, USHIELD_IOC_BOX_MEMBER_ADD, &mreq) == 0);
+        if (root) {
+            check("BOX_MEMBER_ADD by foreign uid denied", child_box_member_add(65534, bid) == 1);
+        } else {
+            skip("BOX_MEMBER_ADD by foreign uid (needs root)");
+        }
+        check("BOX_MEMBER_DEL (owner)", ioctl(fd, USHIELD_IOC_BOX_MEMBER_DEL, &mreq) == 0);
     }
-    check("GROUP_DEL (owner)", ioctl(fd, USHIELD_IOC_GROUP_DEL, &grp) == 0);
 
     if (root) {
         /* Supervisor-only configuration. */
@@ -286,9 +294,9 @@ int main(void) {
         ushield_policy_t deny_all = {.default_allow = 0, .rule_count = 0};
         check("POLICY_SET (deny create)", ioctl(fd, USHIELD_IOC_POLICY_SET, &deny_all) == 0);
         check("UNREGISTER_SUPERVISOR", ioctl(fd, USHIELD_IOC_UNREGISTER_SUPERVISOR) == 0);
-        int denied = ioctl(fd, USHIELD_IOC_CONTAINER_CREATE,
-                           &(ushield_container_spec_t){.base_template = USHIELD_BASE_BARE});
-        check("CONTAINER_CREATE denied by policy", denied < 0);
+        int denied = ioctl(fd, USHIELD_IOC_BOX_BUILD,
+                           &(ushield_box_spec_t){.base_template = USHIELD_BASE_EMPTY});
+        check("BOX_BUILD denied by policy", denied < 0);
 
         check("REGISTER_SUPERVISOR (again)", register_supervisor(fd, NULL) == 0);
         ushield_policy_t allow_all = {.default_allow = USHIELD_CREATE_ALL, .rule_count = 0};
@@ -298,8 +306,67 @@ int main(void) {
         skip("PUSH_DELTA / PATCH_RESOURCE / POLICY_SET / creation gate");
     }
 
-    if (cid >= 0)
-        check("CONTAINER_DELETE (owner)", ioctl(fd, USHIELD_IOC_CONTAINER_DELETE, &cid) == 0);
+    if (bid >= 0) {
+        /* Dump, then seal the caller and destroy. (Freeze is tested above, before
+         * the caller itself is a member process.) */
+        ushield_dump_request_t dreq = {.box = (uint32_t)bid, .what = USHIELD_DUMP_ALL};
+        check("BOX_DUMP (owner)", ioctl(fd, USHIELD_IOC_BOX_DUMP, &dreq) >= 0);
+
+        ushield_seal_request_t sreq = {.box = (uint32_t)bid, .pid = 0};
+        snprintf(sreq.binary_path, sizeof(sreq.binary_path), "/tmp/ushield-smoke");
+        check("SEAL (self)", ioctl(fd, USHIELD_IOC_SEAL, &sreq) >= 0);
+
+        /* Rule resolution order: supervisor > process > box > baseline. */
+        ushield_rule_request_t rreq = {.target = USHIELD_RULE_TARGET_BOX,
+                                       .op = USHIELD_RULE_OP_SET,
+                                       .box = (uint32_t)bid,
+                                       .rule_id = 0};
+        rreq.rule.target_count = 1;
+        rreq.rule.targets[0].resource = USHIELD_RES_SYSCALL;
+        rreq.rule.targets[0].match_id = 257;
+        rreq.rule.action = USHIELD_ACTION_ALLOW;
+        check("RULE box = ALLOW", ioctl(fd, USHIELD_IOC_RULE, &rreq) == 0);
+
+        ushield_resolve_request_t q = {.box = (uint32_t)bid,
+                                       .pid = 0,
+                                       .resource = USHIELD_RES_SYSCALL,
+                                       .match_id = 257};
+        check("resolve box wins", ioctl(fd, USHIELD_IOC_RESOLVE, &q) == USHIELD_ACTION_ALLOW);
+
+        rreq.target = USHIELD_RULE_TARGET_PROCESS;
+        rreq.pid = 0;
+        rreq.rule.action = USHIELD_ACTION_EMULATE;
+        check("RULE process = EMULATE", ioctl(fd, USHIELD_IOC_RULE, &rreq) == 0);
+        check("resolve process beats box", ioctl(fd, USHIELD_IOC_RESOLVE, &q) == USHIELD_ACTION_EMULATE);
+
+        if (root) {
+            ushield_policy_t base = {.default_allow = USHIELD_CREATE_ALL,
+                                     .rule_count = 0,
+                                     .baseline_action = USHIELD_ACTION_HOOK};
+            check("POLICY_SET baseline = HOOK", ioctl(fd, USHIELD_IOC_POLICY_SET, &base) == 0);
+
+            rreq.target = USHIELD_RULE_TARGET_SUPERVISOR;
+            rreq.rule.action = USHIELD_ACTION_DENY;
+            check("RULE supervisor = DENY", ioctl(fd, USHIELD_IOC_RULE, &rreq) == 0);
+            check("resolve supervisor beats process",
+                  ioctl(fd, USHIELD_IOC_RESOLVE, &q) == USHIELD_ACTION_DENY);
+
+            rreq.op = USHIELD_RULE_OP_DEL;
+            check("RULE supervisor del", ioctl(fd, USHIELD_IOC_RULE, &rreq) == 0);
+            check("resolve back to process",
+                  ioctl(fd, USHIELD_IOC_RESOLVE, &q) == USHIELD_ACTION_EMULATE);
+
+            ushield_resolve_request_t q2 = {.box = (uint32_t)bid,
+                                            .pid = USHIELD_NO_PROCESS,
+                                            .resource = USHIELD_RES_SYSCALL,
+                                            .match_id = 9999};
+            check("resolve falls to baseline", ioctl(fd, USHIELD_IOC_RESOLVE, &q2) == USHIELD_ACTION_HOOK);
+        } else {
+            skip("rule order (supervisor / baseline) needs root");
+        }
+
+        check("BOX_DESTROY (owner)", ioctl(fd, USHIELD_IOC_BOX_DESTROY, &bid) == 0);
+    }
 
     usleep(50 * 1000);
     dump_events(ring);
