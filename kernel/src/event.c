@@ -6,7 +6,7 @@
 
 /*
  * Ring buffer writer. Single producer (whatever context raises the event) and
- * single consumer (the mmap'ing daemon). No locking: the producer owns `head`,
+ * single consumer (an mmap'ing telemetry reader). No locking: the producer owns `head`,
  * the consumer owns `tail`, and the payload slot is written before `head` is
  * published (smp_wmb), exactly like the Linux trace ring.
  */

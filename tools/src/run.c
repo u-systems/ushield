@@ -1,15 +1,19 @@
 /*
- * ushield-run - userspace container launcher for uShield.
+ * ushield-run - userspace box launcher for µShield.
  *
  * Builds a real container out of Linux namespaces (user, mount, pid, uts, ipc)
  * and runs a program inside it, then registers the process with ushield.ko so
  * the kernel policy/telemetry plane knows about it.
  *
+ * The environment is a fold of delta layers over an empty base. `--base` picks
+ * a named preset (ordinary layer arrays), and every `-b/-t/-k/-e` appends one
+ * operation to a command line layer. Both are run through ushield_apply().
+ *
  * Ring 0 enforcement (memory firewall, syscall gate) is not wired up yet, so
  * this is isolation-by-namespace: it virtualizes the kernel's *view* without
- * trapping syscalls on the fast path. Sharing (a host path into the container,
- * a container path out, or two containers together) is a bind mount or an fd,
- * never a syscall filter.
+ * trapping syscalls on the fast path. Sharing (a host path into the box, a box
+ * path out, or two boxes together) is a bind mount or an fd, never a syscall
+ * filter.
  *
  * Usage:
  *   ushield-run [--base empty|minimal|clone|host]
@@ -27,6 +31,7 @@
 #define _GNU_SOURCE
 #endif
 #include <ushield_uapi.h>
+#include <ushield_layer.h>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -49,18 +54,11 @@ struct run_opts {
     gid_t gid;
     int dev_fd;
     int bid;
-    const char *base;
-    const char *root;      /* host staging dir for the new root */
+    ushield_preset_t preset;
+    ushield_delta_layer_t cli; /* one op per -b/-t/-k/-e */
+    const char *root;          /* host staging dir for the new root */
     int net_host;
-    char **binds;
-    int nbind;
-    char **tmpfs;
-    int ntmpfs;
-    char **masks;
-    int nmask;
-    char **envs;
-    int nenv;
-    char **prog;           /* program + args (NULL terminated) */
+    char **prog; /* program + args (NULL terminated) */
 };
 
 static void die(const char *fmt, ...) {
@@ -100,11 +98,17 @@ static void mkdir_p(const char *path) {
 
 static void write_file(const char *path, const char *data) {
     int fd = open(path, O_WRONLY);
+    ssize_t n;
     if (fd < 0)
         return;
-    ssize_t n = write(fd, data, strlen(data));
+    n = write(fd, data, strlen(data));
     (void)n;
     close(fd);
+}
+
+static void cli_put(struct run_opts *o, const ushield_delta_op_t *op) {
+    if (ushield_layer_put(&o->cli, op) != 0)
+        die("too many delta operations");
 }
 
 /* Bind-mount `src` at `dst` inside the new root, read-only unless ro == 0. */
@@ -136,9 +140,33 @@ static void bind_into(const char *root, const char *src, const char *dst, int ro
     }
 }
 
+/* Materialize one view's mounts inside the staging root. */
+static void mount_view(const char *root, const ushield_view_t *view) {
+    for (uint32_t i = 0; i < view->mount_count; i++) {
+        const ushield_view_mount_t *m = &view->mounts[i];
+        char dst[PATH_MAX];
+        if (!m->present)
+            continue;
+        if (m->flags & USHIELD_OPF_TMPFS) {
+            path_join(dst, sizeof(dst), root, m->target);
+            mkdir_p(dst);
+            mount("tmpfs", dst, "tmpfs", 0, "mode=0755");
+        } else if (m->flags & USHIELD_OPF_MASK) {
+            path_join(dst, sizeof(dst), root, m->target);
+            mkdir_p(dst);
+            mount("tmpfs", dst, "tmpfs", 0, "mode=0000"); /* hide the path */
+        } else {
+            bind_into(root, m->source, m->target, !(m->flags & USHIELD_OPF_RW));
+        }
+    }
+}
+
 static int child_main(void *arg) {
     struct run_opts *o = arg;
     char buf[128];
+    const ushield_delta_layer_t *preset;
+    size_t preset_count = 0;
+    ushield_view_t *view;
 
     /* 1. Map uid/gid 0 in the new user namespace to the caller. */
     write_file("/proc/self/setgroups", "deny");
@@ -153,7 +181,7 @@ static int child_main(void *arg) {
 
     /* 3. Lay down the new root. */
     if (getenv("USHIELD_DEBUG"))
-        fprintf(stderr, "root=%s base=%s\n", o->root, o->base);
+        fprintf(stderr, "root=%s preset=%d\n", o->root, (int)o->preset);
     mkdir_p(o->root);
     const char *dirs[] = {"/proc", "/dev", "/sys", "/tmp", "/etc", "/usr",
                           "/lib",  "/bin", "/sbin", NULL};
@@ -164,17 +192,16 @@ static int child_main(void *arg) {
             fprintf(stderr, "ushield-run: mkdir %s: %s\n", p, strerror(errno));
     }
 
-    if (strcmp(o->base, "host") == 0) {
-        bind_into(o->root, "/", "/", 0); /* 1:1 host mirror, reachable */
-    } else if (strcmp(o->base, "clone") == 0) {
-        bind_into(o->root, "/", "/", 1); /* mediated 1:1 mirror, read-only */
-    } else if (strcmp(o->base, "minimal") == 0) {
-        const char *ro[] = {"/usr", "/lib", "/lib64", "/bin", "/sbin", "/etc", NULL};
-        for (int i = 0; ro[i]; i++)
-            bind_into(o->root, ro[i], ro[i], 1);
-    }
-    /* EMPTY binds nothing; every base still needs /dev and /proc below. */
-    /* Every base still needs /dev and /proc. */
+    /* 4. Preset layers (empty base + preset). */
+    view = calloc(1, sizeof(*view));
+    if (!view)
+        die("calloc view failed");
+    preset = ushield_preset_layers(o->preset, &preset_count);
+    if (ushield_apply(view, preset, preset_count) != 0)
+        die("preset apply failed");
+    mount_view(o->root, view);
+
+    /* Every base still needs /dev and /proc, regardless of preset. */
     bind_into(o->root, "/dev", "/dev", 1);
     {
         char proc[PATH_MAX];
@@ -183,44 +210,32 @@ static int child_main(void *arg) {
             warnx("mount proc");
     }
 
-    /* 4. Apply delta mounts (bind / tmpfs / mask), in order. */
-    for (int i = 0; i < o->nbind; i++) {
-        char spec[PATH_MAX * 2];
-        snprintf(spec, sizeof(spec), "%s", o->binds[i]);
-        int ro = 1;
-        char *colon = strrchr(spec, ':');
-        if (colon && (strcmp(colon, ":ro") == 0 || strcmp(colon, ":rw") == 0)) {
-            ro = strcmp(colon, ":ro") == 0;
-            *colon = '\0';
-            colon = strrchr(spec, ':');
-        }
-        if (!colon)
-            die("bad bind '%s' (want SRC:DST[:ro|rw])", o->binds[i]);
-        *colon = '\0';
-        bind_into(o->root, spec, colon + 1, ro);
-    }
-    for (int i = 0; i < o->ntmpfs; i++) {
-        char dst[PATH_MAX];
-        path_join(dst, sizeof(dst), o->root, o->tmpfs[i]);
-        mkdir_p(dst);
-        mount("tmpfs", dst, "tmpfs", 0, "mode=0755");
-    }
-    for (int i = 0; i < o->nmask; i++) {
-        char dst[PATH_MAX];
-        path_join(dst, sizeof(dst), o->root, o->masks[i]);
-        mkdir_p(dst);
-        mount("tmpfs", dst, "tmpfs", 0, "mode=0000"); /* hide the path */
-    }
+    /* 5. Command line layer, applied on top and in order. */
+    memset(view, 0, sizeof(*view));
+    if (ushield_apply(view, &o->cli, 1) != 0)
+        die("cli apply failed");
+    mount_view(o->root, view);
 
-    /* 5. Enter the new root. */
+    /* 6. Enter the new root. */
     if (chdir(o->root) != 0 || chroot(".") != 0 || chdir("/") != 0)
-        die("chroot into the container root failed");
+        die("chroot into the box root failed");
 
-    /* 6. Environment. */
-    for (int i = 0; i < o->nenv; i++)
-        putenv(o->envs[i]);
+    /* 7. Environment from the command line layer. */
+    for (uint32_t i = 0; i < view->env_count; i++) {
+        const ushield_view_env_t *e = &view->envs[i];
+        size_t n;
+        char *kv;
+        if (!e->present)
+            continue;
+        n = strlen(e->key) + strlen(e->value) + 2;
+        kv = malloc(n);
+        if (!kv)
+            die("malloc env failed");
+        snprintf(kv, n, "%s=%s", e->key, e->value);
+        putenv(kv);
+    }
 
-    /* 7. Register the process with ushield.ko (fd was opened before fork, so it
+    /* 8. Register the process with ushield.ko (fd was opened before fork, so it
      *    survives the namespace change). */
     if (o->dev_fd >= 0 && o->bid >= 0) {
         ushield_seal_request_t req = {0};
@@ -230,7 +245,7 @@ static int child_main(void *arg) {
         ioctl(o->dev_fd, USHIELD_IOC_SEAL, &req);
     }
 
-    /* 8. Run the program. */
+    /* 9. Run the program. */
     execvp(o->prog[0], o->prog);
     fprintf(stderr, "ushield-run: exec %s: %s\n", o->prog[0], strerror(errno));
     _exit(127);
@@ -243,26 +258,75 @@ static void usage(void) {
     exit(2);
 }
 
-int main(int argc, char **argv) {
-    struct run_opts o = {.dev_fd = -1, .bid = -1, .base = "minimal", .net_host = 1,
-                         .uid = getuid(), .gid = getgid()};
-    o.binds = calloc(argc, sizeof(char *));
-    o.tmpfs = calloc(argc, sizeof(char *));
-    o.masks = calloc(argc, sizeof(char *));
-    o.envs = calloc(argc, sizeof(char *));
+static ushield_preset_t parse_preset(const char *name) {
+    if (strcmp(name, "empty") == 0)
+        return USHIELD_PRESET_EMPTY;
+    if (strcmp(name, "clone") == 0)
+        return USHIELD_PRESET_CLONE;
+    if (strcmp(name, "host") == 0)
+        return USHIELD_PRESET_HOST;
+    return USHIELD_PRESET_MINIMAL;
+}
 
+static void add_bind(struct run_opts *o, char *spec) {
+    int ro = 1;
+    char *colon;
+    ushield_delta_op_t op;
+    char buf[PATH_MAX * 2];
+
+    snprintf(buf, sizeof(buf), "%s", spec);
+    colon = strrchr(buf, ':');
+    if (colon && (strcmp(colon, ":ro") == 0 || strcmp(colon, ":rw") == 0)) {
+        ro = strcmp(colon, ":ro") == 0;
+        *colon = '\0';
+        colon = strrchr(buf, ':');
+    }
+    if (!colon)
+        die("bad bind '%s' (want SRC:DST[:ro|rw])", spec);
+    *colon = '\0';
+    if (ushield_op_mount_add(&op, ro ? USHIELD_OPF_RO : USHIELD_OPF_RW, buf, colon + 1) != 0)
+        die("bad bind '%s'", spec);
+    cli_put(o, &op);
+}
+
+static void add_tmpfs(struct run_opts *o, const char *path, uint32_t flags) {
+    ushield_delta_op_t op;
+    if (ushield_op_mount_add(&op, flags, NULL, path) != 0)
+        die("bad mount '%s'", path);
+    cli_put(o, &op);
+}
+
+static void add_env(struct run_opts *o, char *spec) {
+    ushield_delta_op_t op;
+    char *eq = strchr(spec, '=');
+    if (!eq)
+        die("bad environment '%s' (want KEY=VAL)", spec);
+    *eq = '\0';
+    if (ushield_op_env_add(&op, spec, eq + 1) != 0)
+        die("bad environment '%s'", spec);
+    cli_put(o, &op);
+}
+
+int main(int argc, char **argv) {
+    struct run_opts o = {.dev_fd = -1,
+                         .bid = -1,
+                         .preset = USHIELD_PRESET_MINIMAL,
+                         .net_host = 1,
+                         .uid = getuid(),
+                         .gid = getgid()};
     int i = 1;
+
     for (; i < argc; i++) {
         if (strcmp(argv[i], "--base") == 0 && i + 1 < argc)
-            o.base = argv[++i];
+            o.preset = parse_preset(argv[++i]);
         else if (strcmp(argv[i], "-b") == 0 && i + 1 < argc)
-            o.binds[o.nbind++] = argv[++i];
+            add_bind(&o, argv[++i]);
         else if (strcmp(argv[i], "-t") == 0 && i + 1 < argc)
-            o.tmpfs[o.ntmpfs++] = argv[++i];
+            add_tmpfs(&o, argv[++i], USHIELD_OPF_TMPFS);
         else if (strcmp(argv[i], "-k") == 0 && i + 1 < argc)
-            o.masks[o.nmask++] = argv[++i];
+            add_tmpfs(&o, argv[++i], USHIELD_OPF_MASK);
         else if (strcmp(argv[i], "-e") == 0 && i + 1 < argc)
-            o.envs[o.nenv++] = argv[++i];
+            add_env(&o, argv[++i]);
         else if (strcmp(argv[i], "--net") == 0 && i + 1 < argc)
             o.net_host = strcmp(argv[++i], "host") == 0;
         else if (strcmp(argv[i], "--") == 0) {
@@ -275,18 +339,10 @@ int main(int argc, char **argv) {
         usage();
     o.prog = &argv[i];
 
-    /* Create the container in the kernel (optional: it may be unloaded). */
+    /* Create the box in the kernel (optional: it may be unloaded). */
     o.dev_fd = open("/dev/" USHIELD_DEVICE_NAME, O_RDWR);
     if (o.dev_fd >= 0) {
         ushield_box_spec_t spec = {.permissions = USHIELD_PERM_ADMIN};
-        if (strcmp(o.base, "empty") == 0)
-            spec.base_template = USHIELD_BASE_EMPTY;
-        else if (strcmp(o.base, "clone") == 0)
-            spec.base_template = USHIELD_BASE_CLONE;
-        else if (strcmp(o.base, "host") == 0)
-            spec.base_template = USHIELD_BASE_HOST;
-        else
-            spec.base_template = USHIELD_BASE_MINIMAL;
         o.bid = (int)ioctl(o.dev_fd, USHIELD_IOC_BOX_BUILD, &spec);
         if (o.bid < 0) {
             warnx("BOX_BUILD");
@@ -315,7 +371,7 @@ int main(int argc, char **argv) {
     int status = 0;
     waitpid(pid, &status, 0);
 
-    /* Tear down the staging root and the kernel container. */
+    /* Tear down the staging root and the kernel box. */
     char cmd[PATH_MAX + 32];
     snprintf(cmd, sizeof(cmd), "umount -R %s 2>/dev/null; rmdir %s 2>/dev/null", o.root, o.root);
     if (system(cmd) != 0) { /* best effort */ }

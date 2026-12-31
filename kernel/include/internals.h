@@ -20,11 +20,14 @@
 /* Every privileged object carries an `authz` ACL set; the privilege          */
 /* framework (privilege.c) is the only code that reads it to decide access.   */
 /*                                                                           */
-/* A `box` is the only isolation scope. It replaces what used to be a         */
-/* container and a group: it carries a base and delta layers, owns rules and  */
-/* processes, and holds a mixed set of members (uids, gids, pids, paths,      */
-/* other boxes, or specific processes). Boxes nest, so a box can contain other */
-/* boxes to any depth.                                                        */
+/* A `box` is one runtime and isolation scope, equivalent to a container or   */
+/* VM. The target model allows boxes to nest as inner scopes inside an outer  */
+/* box on the same execution plane, without a second µShield install or a    */
+/* hypervisor; nesting is not implemented in this transitional model yet.     */
+/* Every box starts from an empty universe and is shaped only by its delta    */
+/* layers; it owns rules and processes, and holds a legacy mixed set of       */
+/* members (uids, gids, pids, paths, or specific processes).                  */
+/* USHIELD_MEMBER_BOX is transitional until policy groups replace it.         */
 /* ------------------------------------------------------------------------- */
 
 typedef struct ushield_exec_info {
@@ -50,7 +53,6 @@ typedef struct ushield_process {
 typedef struct ushield_box {
     ushield_acl_set_t authz;
     uint32_t id;
-    uint32_t base;           /* ushield_base_t */
     uint32_t default_action; /* USHIELD_ACTION_* for an unlisted access (0 = deny+kill) */
     uint32_t processes_count;
     uint32_t rules_count;
@@ -68,7 +70,6 @@ typedef struct ushield_box {
  * matching `binary_path` starts, it is sealed under these policy layers. */
 struct ushield_target_rule {
     uint32_t active;
-    uint32_t base_template;     /* ushield_base_t */
     uint32_t default_perm_mask; /* USHIELD_PERM_* */
     int32_t creator_pid;
     char binary_path[USHIELD_MAX_PATH];
@@ -157,6 +158,40 @@ static inline const char *ushield_event_name(ushield_event_type_t event) {
         return "process.configure";
     case USEP_(SEAL):
         return "process.seal";
+    case USHIELD_EVENT_PE_REGISTER:
+        return "policy.register";
+    case USHIELD_EVENT_PE_EVICT:
+        return "policy.evict";
+    case USHIELD_EVENT_PE_REJECT:
+        return "policy.reject";
+    case USHIELD_EVENT_COMMAND_SUBMIT:
+        return "command.submit";
+    case USHIELD_EVENT_COMMAND_DELIVER:
+        return "command.deliver";
+    case USHIELD_EVENT_COMMAND_REPLY:
+        return "command.reply";
+    case USHIELD_EVENT_COMMAND_DROP:
+        return "command.drop";
+    case USHIELD_EVENT_DELEGATION_SET:
+        return "delegation.set";
+    case USHIELD_EVENT_DELEGATION_REVOKE:
+        return "delegation.revoke";
+    case USHIELD_EVENT_DELEGATION_DENY:
+        return "delegation.deny";
+    case USHIELD_EVENT_POLICY_GENERATION:
+        return "policy.generation";
+    case USHIELD_EVENT_POLICY_CACHE_SET:
+        return "policy.cache.set";
+    case USHIELD_EVENT_POLICY_CACHE_REVOKE:
+        return "policy.cache.revoke";
+    case USHIELD_EVENT_POLICY_CACHE_FLUSH:
+        return "policy.cache.flush";
+    case USHIELD_EVENT_POLICY_CHECK:
+        return "policy.check";
+    case USHIELD_EVENT_TIMER_PULSE:
+        return "timer.pulse";
+    case USHIELD_EVENT_TRAP:
+        return "trap";
     default:
         return "event";
     }
@@ -180,6 +215,8 @@ static inline const char *ushield_resource_name(ushield_resource_t resource) {
         return "process";
     case USHIELD_RES_MGMT:
         return "management";
+    case USHIELD_RES_MOUNT:
+        return "mount";
     default:
         return "resource";
     }

@@ -1,4 +1,4 @@
-#define pr_fmt(fmt) "[uShield] " fmt
+#define pr_fmt(fmt) "[µShield] " fmt
 
 #include <linux/cdev.h>
 #include <linux/cred.h>
@@ -19,12 +19,17 @@
 #include "../include/event.h"
 #include "../include/internals.h"
 #include "../include/privilege.h"
+#include "../include/policy.h"
 #include "../include/process.h"
+#include "../include/timer.h"
+#include "../include/core.h"
+#include "../include/signal.h"
+#include "../include/callback.h"
 
 MODULE_LICENSE("GPL");
 MODULE_AUTHOR("tralsesec");
-MODULE_DESCRIPTION("uShield Ring 0 sandbox & telemetry module");
-MODULE_VERSION("0.4.0");
+MODULE_DESCRIPTION("µShield Ring 0 mechanism, policy-engine transport and delegation checks");
+MODULE_VERSION("0.5.0");
 
 /* Shared symbols, defined once here and referenced by the other TUs. */
 struct ushield_registry registry;
@@ -71,7 +76,6 @@ static int target_rule_register(const ushield_target_config_t *cfg) {
     idx = target_rule_find_locked(cfg->binary_path);
     if (idx >= 0) {
         rule = registry.target_rules[idx];
-        rule->base_template = cfg->base_template;
         rule->default_perm_mask = cfg->default_perm_mask & USHIELD_PERM_ALL;
     } else if (registry.rule_count < USHIELD_MAX_TARGET_RULES) {
         rule = kzalloc(sizeof(*rule), GFP_KERNEL);
@@ -80,7 +84,6 @@ static int target_rule_register(const ushield_target_config_t *cfg) {
             goto out;
         }
         strscpy(rule->binary_path, cfg->binary_path, sizeof(rule->binary_path));
-        rule->base_template = cfg->base_template;
         rule->default_perm_mask = cfg->default_perm_mask & USHIELD_PERM_ALL;
         rule->creator_pid = cp;
         rule->active = 1;
@@ -170,8 +173,7 @@ static int target_rule_push_delta(const ushield_delta_layer_t *layer) {
     spin_unlock_irqrestore(&registry.lock, flags);
 
     if (status == 0)
-        ushield_produce_event_sys(USEP_(CONFIGURE), "delta attached (%u mounts, %u envs)\n",
-                                  layer->mount_count, layer->env_count);
+        ushield_produce_event_sys(USEP_(CONFIGURE), "delta attached (%u ops)\n", layer->op_count);
     return status;
 }
 
@@ -301,7 +303,7 @@ static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg
          * supervisors only root or a principal granted PASSWD. */
         if (current_cred()->uid.val != 0 && !ushield_is_supervisor_current())
             return -EPERM;
-        if (ushield_authorize(&registry.supervisor_acl, USHIELD_PERM_PASSWD) < 0)
+        if (ushield_authorize_acl_only(&registry.supervisor_acl, USHIELD_PERM_PASSWD) < 0)
             return -EPERM;
         if (copy_from_user(&pw, (void __user *)arg, sizeof(pw)))
             return -EFAULT;
@@ -324,7 +326,7 @@ static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 
         if (current_cred()->uid.val != 0 && !ushield_is_supervisor_current())
             return -EPERM;
-        if (ushield_authorize(&registry.supervisor_acl, USHIELD_PERM_PASSWD) < 0)
+        if (ushield_authorize_acl_only(&registry.supervisor_acl, USHIELD_PERM_PASSWD) < 0)
             return -EPERM;
         if (copy_from_user(&pw, (void __user *)arg, sizeof(pw)))
             return -EFAULT;
@@ -534,6 +536,250 @@ static long ushield_ioctl(struct file *file, unsigned int cmd, unsigned long arg
     case USHIELD_IOC_PROCESS_CONFIGURE:
         return -ENOSYS;
 
+    case USHIELD_IOC_PE_REGISTER: {
+        ushield_pe_register_t req;
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+            return -EFAULT;
+        req.path[USHIELD_MAX_PATH - 1] = '\0';
+        return ushield_policy_engine_register(&req);
+    }
+
+    case USHIELD_IOC_PE_EVICT:
+        return ushield_policy_engine_evict();
+
+    case USHIELD_IOC_PE_INFO: {
+        ushield_pe_info_t info;
+        int rc = ushield_policy_engine_info(&info);
+        if (rc)
+            return rc;
+        return copy_to_user((void __user *)arg, &info, sizeof(info)) ? -EFAULT : 0;
+    }
+
+    case USHIELD_IOC_CMD_SUBMIT: {
+        ushield_command_t *cmd = kmalloc(sizeof(*cmd), GFP_KERNEL);
+        int rc;
+        if (!cmd)
+            return -ENOMEM;
+        if (copy_from_user(cmd, (void __user *)arg, sizeof(*cmd))) {
+            kfree(cmd);
+            return -EFAULT;
+        }
+        rc = ushield_command_submit(cmd);
+        if (rc == 0 && copy_to_user((void __user *)arg, cmd, sizeof(*cmd)))
+            rc = -EFAULT;
+        kfree(cmd);
+        return rc;
+    }
+
+    case USHIELD_IOC_CMD_RESULT: {
+        ushield_command_result_t *result = kmalloc(sizeof(*result), GFP_KERNEL);
+        int rc;
+        if (!result)
+            return -ENOMEM;
+        if (copy_from_user(result, (void __user *)arg, sizeof(*result))) {
+            kfree(result);
+            return -EFAULT;
+        }
+        rc = ushield_command_result(result);
+        if (rc == 0 && copy_to_user((void __user *)arg, result, sizeof(*result)))
+            rc = -EFAULT;
+        kfree(result);
+        return rc;
+    }
+
+    case USHIELD_IOC_PE_RECV: {
+        ushield_command_t *cmd = kmalloc(sizeof(*cmd), GFP_KERNEL);
+        int rc;
+        if (!cmd)
+            return -ENOMEM;
+        rc = ushield_pe_recv(cmd);
+        if (rc == 0 && copy_to_user((void __user *)arg, cmd, sizeof(*cmd)))
+            rc = -EFAULT;
+        kfree(cmd);
+        return rc;
+    }
+
+    case USHIELD_IOC_PE_REPLY: {
+        ushield_command_result_t *result = kmalloc(sizeof(*result), GFP_KERNEL);
+        int rc;
+        if (!result)
+            return -ENOMEM;
+        if (copy_from_user(result, (void __user *)arg, sizeof(*result))) {
+            kfree(result);
+            return -EFAULT;
+        }
+        rc = ushield_pe_reply(result);
+        kfree(result);
+        return rc;
+    }
+
+    case USHIELD_IOC_DELEGATE: {
+        ushield_delegation_request_t req;
+        int rc;
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+            return -EFAULT;
+        rc = ushield_delegation_apply(&req);
+        if (rc == 0 && copy_to_user((void __user *)arg, &req, sizeof(req)))
+            rc = -EFAULT;
+        return rc;
+    }
+
+    case USHIELD_IOC_DELEGATE_CHECK: {
+        ushield_delegation_check_t req;
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+            return -EFAULT;
+        if (!ushield_delegation_authorized(req.scope_kind, req.scope_id, req.task_id,
+                                           req.operation_class, req.operation_id,
+                                           req.object_type, req.object_id, req.rights,
+                                           req.size)) {
+            ushield_produce_event_alarm(0, 0, "delegation check denied by pid %d\n", cp);
+            return -EPERM;
+        }
+        return 0;
+    }
+
+    case USHIELD_IOC_POLICY_GENERATION: {
+        uint32_t generation;
+        if (copy_from_user(&generation, (void __user *)arg, sizeof(generation)))
+            return -EFAULT;
+        return ushield_policy_generation_set(generation);
+    }
+
+    case USHIELD_IOC_CACHE_INSTALL: {
+        ushield_policy_cache_entry_t entry;
+        int rc;
+        if (copy_from_user(&entry, (void __user *)arg, sizeof(entry)))
+            return -EFAULT;
+        rc = ushield_policy_cache_install(&entry);
+        if (rc == 0 && copy_to_user((void __user *)arg, &entry, sizeof(entry)))
+            rc = -EFAULT;
+        return rc;
+    }
+
+    case USHIELD_IOC_CACHE_REVOKE: {
+        uint64_t id;
+        if (copy_from_user(&id, (void __user *)arg, sizeof(id)))
+            return -EFAULT;
+        return ushield_policy_cache_revoke(id);
+    }
+
+    case USHIELD_IOC_CACHE_FLUSH:
+        return ushield_policy_cache_flush();
+
+    case USHIELD_IOC_POLICY_CHECK: {
+        ushield_policy_check_t req;
+        int rc;
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+            return -EFAULT;
+        rc = ushield_policy_check(&req);
+        if (rc == 0 && copy_to_user((void __user *)arg, &req, sizeof(req)))
+            rc = -EFAULT;
+        return rc;
+    }
+
+    case USHIELD_IOC_TIMER_SET: {
+        ushield_timer_config_t cfg;
+        if (copy_from_user(&cfg, (void __user *)arg, sizeof(cfg)))
+            return -EFAULT;
+        if (cfg.flags)
+            return -EINVAL;
+        if (current_cred()->uid.val != 0 && !ushield_is_supervisor_current() &&
+            !ushield_policy_engine_is_current())
+            return -EPERM;
+        return ushield_timer_set(cfg.interval_ms);
+    }
+
+    case USHIELD_IOC_SIGNAL_RECV: {
+        ushield_signal_t signal;
+        int rc;
+        rc = ushield_signal_recv(&signal);
+        if (rc)
+            return rc;
+        return copy_to_user((void __user *)arg, &signal, sizeof(signal)) ? -EFAULT : 0;
+    }
+
+    case USHIELD_IOC_SIGNAL_INFO: {
+        ushield_signal_info_t info;
+        int rc = ushield_signal_info(&info);
+        if (rc)
+            return rc;
+        return copy_to_user((void __user *)arg, &info, sizeof(info)) ? -EFAULT : 0;
+    }
+
+    case USHIELD_IOC_SIGNAL_FLUSH:
+        return ushield_signal_flush();
+
+    case USHIELD_IOC_CALLBACK_REGISTER: {
+        ushield_callback_record_t record;
+        int rc;
+        if (copy_from_user(&record, (void __user *)arg, sizeof(record)))
+            return -EFAULT;
+        rc = ushield_callback_register(&record);
+        if (rc == 0 && copy_to_user((void __user *)arg, &record, sizeof(record)))
+            rc = -EFAULT;
+        return rc;
+    }
+
+    case USHIELD_IOC_CALLBACK_AGENT: {
+        ushield_callback_agent_t agent;
+        if (copy_from_user(&agent, (void __user *)arg, sizeof(agent)))
+            return -EFAULT;
+        agent.path[USHIELD_MAX_PATH - 1] = '\0';
+        return ushield_callback_agent_set(&agent);
+    }
+
+    case USHIELD_IOC_CALLBACK_LAUNCH: {
+        ushield_callback_launch_t launch;
+        if (copy_from_user(&launch, (void __user *)arg, sizeof(launch)))
+            return -EFAULT;
+        return ushield_callback_launch(&launch);
+    }
+
+    case USHIELD_IOC_CALLBACK_QUERY: {
+        ushield_callback_record_t record;
+        int rc;
+        if (copy_from_user(&record, (void __user *)arg, sizeof(record)))
+            return -EFAULT;
+        rc = ushield_callback_query(&record);
+        if (rc == 0 && copy_to_user((void __user *)arg, &record, sizeof(record)))
+            rc = -EFAULT;
+        return rc;
+    }
+
+    case USHIELD_IOC_CALLBACK_REVOKE: {
+        uint64_t id;
+        if (copy_from_user(&id, (void __user *)arg, sizeof(id)))
+            return -EFAULT;
+        return ushield_callback_revoke(id);
+    }
+
+    case USHIELD_IOC_PAGE_PROTECT: {
+        ushield_page_protect_t req;
+        if (copy_from_user(&req, (void __user *)arg, sizeof(req)))
+            return -EFAULT;
+        if (current_cred()->uid.val != 0 && !ushield_policy_engine_is_current())
+            return -EPERM;
+        return ushield_core_page_protect(req.pid, req.start, req.addr, req.len, req.flags);
+    }
+
+    case USHIELD_IOC_TASK_INFO: {
+        ushield_task_info_t info;
+        int rc;
+        if (copy_from_user(&info, (void __user *)arg, sizeof(info)))
+            return -EFAULT;
+        rc = ushield_task_info(&info);
+        if (rc == 0 && copy_to_user((void __user *)arg, &info, sizeof(info)))
+            rc = -EFAULT;
+        return rc;
+    }
+
+    case USHIELD_IOC_CALLBACK_STOP: {
+        uint64_t id;
+        if (copy_from_user(&id, (void __user *)arg, sizeof(id)))
+            return -EFAULT;
+        return ushield_callback_stop(id);
+    }
+
     default:
         pr_warn("unknown ioctl 0x%x from pid %d\n", cmd, cp);
         return -ENOTTY;
@@ -590,6 +836,11 @@ static int __init ushield_init(void) {
     registry.boxes_count = 0;
     registry.rule_count = 0;
     ushield_policy_reset();
+    ushield_policy_plane_init();
+    ushield_timer_init();
+    ushield_signal_init();
+    ushield_callback_init();
+    ushield_core_init();
     registry.supervisor_acl.owner = ushield_principal_uid(0); /* root owns the role */
     registry.supervisor_acl.base_mask = 0;
     registry.supervisor_acl.acl_count = 0;
@@ -642,6 +893,12 @@ fail_ring:
 }
 
 static void __exit ushield_exit(void) {
+    ushield_core_exit();
+    ushield_timer_exit();
+    ushield_callback_exit();
+    ushield_signal_exit();
+    ushield_policy_plane_exit();
+
     for (uint32_t i = 0; i < registry.rule_count; i++) {
         struct ushield_target_rule *rule = registry.target_rules[i];
         if (!rule)

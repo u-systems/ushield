@@ -128,7 +128,7 @@ static uint32_t seal_collect(int32_t root_pid, uint64_t root_start, int32_t *pid
  */
 int ushield_process_seal(const ushield_seal_request_t *req) {
     int32_t root_pid;
-    int32_t pids[USHIELD_MAX_CHILDREN];
+    int32_t *pids;
     uint32_t npids = 0;
     ushield_process_t **newp = NULL;
     unsigned long flags;
@@ -138,6 +138,9 @@ int ushield_process_seal(const ushield_seal_request_t *req) {
 
     if (!req)
         return -EINVAL;
+    pids = kmalloc_array(USHIELD_MAX_CHILDREN, sizeof(*pids), GFP_KERNEL);
+    if (!pids)
+        return -ENOMEM;
     root_pid = req->pid ? req->pid : current->pid;
 
     rcu_read_lock();
@@ -145,6 +148,7 @@ int ushield_process_seal(const ushield_seal_request_t *req) {
         struct task_struct *root = pid_task(find_vpid(root_pid), PIDTYPE_PID);
         if (!root) {
             rcu_read_unlock();
+            kfree(pids);
             return -ESRCH;
         }
         if (root_pid != current->pid && !ushield_is_supervisor_current() &&
@@ -152,20 +156,25 @@ int ushield_process_seal(const ushield_seal_request_t *req) {
             __task_cred(root)->uid.val != current_cred()->uid.val) {
             rcu_read_unlock();
             ushield_produce_event_alarm_permd(req->box, 0, "seal pid %d by pid %d\n", root_pid, cp);
+            kfree(pids);
             return -EPERM;
         }
         npids = seal_collect(root_pid, root->start_time, pids, USHIELD_MAX_CHILDREN);
     }
     rcu_read_unlock();
 
-    if (npids == 0)
+    if (npids == 0) {
+        kfree(pids);
         return -ESRCH;
+    }
 
     /* Allocate on the heap (a 2 KB stack array trips -Wframe-larger-than) and
      * before taking the spinlock, since GFP_KERNEL may sleep. */
     newp = kcalloc(npids, sizeof(*newp), GFP_KERNEL);
-    if (!newp)
+    if (!newp) {
+        kfree(pids);
         return -ENOMEM;
+    }
     for (uint32_t i = 0; i < npids; i++) {
         newp[i] = kzalloc(sizeof(*newp[i]), GFP_KERNEL);
         if (!newp[i]) {
@@ -233,12 +242,14 @@ int ushield_process_seal(const ushield_seal_request_t *req) {
     ushield_produce_event_process(USEP_(SEAL), req->box, first_id ? first_id - 1 : 0,
                                   "sealed pid %d and its graph (%u processes)\n", root_pid, npids);
     kfree(newp);
+    kfree(pids);
     return first_id ? (int)(first_id - 1) : -ESRCH;
 
 free_all:
     for (uint32_t i = 0; i < npids; i++)
         kfree(newp[i]);
     kfree(newp);
+    kfree(pids);
     return rc;
 }
 

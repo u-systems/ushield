@@ -1,6 +1,6 @@
 [
   {
-    "file": "src/main.c",
+    "file": "src/run.c",
     "arguments": [
       "/usr/bin/cc",
       "-std=c11",
@@ -9,12 +9,12 @@
       "-pedantic",
       "-O2",
       "-D_GNU_SOURCE",
-      "src/main.c",
+      "src/run.c",
       "-o",
-      "ushieldd"
+      "ushield-run"
     ],
-    "directory": "/home/tralsesec/Programming/C/ushield/daemon",
-    "output": "ushieldd"
+    "directory": "/home/agent/Programming/ushield/tools",
+    "output": "ushield-run"
   },
   {
     "file": "src/main.c",
