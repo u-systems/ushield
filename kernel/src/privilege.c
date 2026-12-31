@@ -27,11 +27,9 @@ bool ushield_supervisor_alive(void) {
     return alive;
 }
 
-int ushield_authorize(const ushield_acl_set_t *set, uint32_t verb) {
+int ushield_authorize_acl_only(const ushield_acl_set_t *set, uint32_t verb) {
     if (!set)
         return -EINVAL;
-    if (ushield_is_supervisor_current())
-        return 0;
 
     ushield_principal_t user = ushield_principal_current_user();
     ushield_principal_t task = ushield_principal_current_task();
@@ -48,6 +46,14 @@ int ushield_authorize(const ushield_acl_set_t *set, uint32_t verb) {
     }
 
     return (effective & verb) ? 0 : -EPERM;
+}
+
+int ushield_authorize(const ushield_acl_set_t *set, uint32_t verb) {
+    if (!set)
+        return -EINVAL;
+    if (ushield_is_supervisor_current())
+        return 0;
+    return ushield_authorize_acl_only(set, verb);
 }
 
 int ushield_acl_set(ushield_acl_set_t *set, const ushield_acl_t *entry) {

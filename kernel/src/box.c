@@ -43,15 +43,15 @@ static bool exe_path_of(struct task_struct *task, char *buf, size_t cap) {
  * Build a box.
  * Security: gated by the supervisor's CREATE_BOX policy; the creator becomes
  * the owner (its uid), so any process of that uid shares ownership. A box is
- * nested inside another only by adding it as a member (USHIELD_MEMBER_BOX),
- * which itself requires CONFIGURE on the outer box.
+ * one runtime and does not contain other boxes; USHIELD_MEMBER_BOX is
+ * transitional until policy groups replace it.
  */
 int ushield_box_build(const ushield_box_spec_t *spec) {
     unsigned long flags;
     ushield_box_t *box;
     int rc;
 
-    if (!spec || spec->base_template > USHIELD_BASE_HOST)
+    if (!spec)
         return -EINVAL;
 
     rc = ushield_authorize_create(USHIELD_CREATE_BOX);
@@ -66,7 +66,6 @@ int ushield_box_build(const ushield_box_spec_t *spec) {
 
     box->authz.owner = ushield_principal_current_user();
     box->authz.base_mask = spec->permissions & USHIELD_PERM_ALL;
-    box->base = spec->base_template;
     box->default_action = spec->default_action ? spec->default_action : USHIELD_ACTION_DEFAULT;
     box->info.active = true;
     box->info.created_ns = ktime_get_ns();
@@ -82,8 +81,8 @@ int ushield_box_build(const ushield_box_spec_t *spec) {
     spin_unlock_irqrestore(&registry.lock, flags);
 
     ushield_produce_event_box(USEB_(BUILD), box->id,
-                              "box %u built (base %u, base_mask 0x%04x, default_action 0x%02x)\n",
-                              box->id, box->base, box->authz.base_mask, box->default_action);
+                              "box %u built (base_mask 0x%04x, default_action 0x%02x)\n",
+                              box->id, box->authz.base_mask, box->default_action);
     return (int)box->id;
 }
 
@@ -150,20 +149,26 @@ int ushield_box_destroy(uint32_t bid) {
 int ushield_box_freeze(uint32_t bid) {
     unsigned long flags;
     ushield_box_t *box;
-    int32_t pids[USHIELD_MAX_CHILDREN];
+    int32_t *pids;
     uint32_t n = 0;
     int rc;
+
+    pids = kmalloc_array(USHIELD_MAX_CHILDREN, sizeof(*pids), GFP_KERNEL);
+    if (!pids)
+        return -ENOMEM;
 
     spin_lock_irqsave(&registry.lock, flags);
     box = box_locked(bid);
     if (!box) {
         spin_unlock_irqrestore(&registry.lock, flags);
+        kfree(pids);
         return -ESRCH;
     }
     rc = ushield_authorize(&box->authz, USHIELD_PERM_PAUSE);
     if (rc < 0) {
         spin_unlock_irqrestore(&registry.lock, flags);
         deny_box(bid, "freeze");
+        kfree(pids);
         return rc;
     }
     for (uint32_t i = 0; i < box->processes_count && n < USHIELD_MAX_CHILDREN; i++) {
@@ -175,6 +180,7 @@ int ushield_box_freeze(uint32_t bid) {
 
     for (uint32_t i = 0; i < n; i++)
         ushield_pause_process(pids[i]);
+    kfree(pids);
 
     ushield_produce_event_box(USEB_(FREEZE), bid, "box %u frozen (%u processes)\n", bid, n);
     return 0;
@@ -187,20 +193,26 @@ int ushield_box_freeze(uint32_t bid) {
 int ushield_box_thaw(uint32_t bid) {
     unsigned long flags;
     ushield_box_t *box;
-    int32_t pids[USHIELD_MAX_CHILDREN];
+    int32_t *pids;
     uint32_t n = 0;
     int rc;
+
+    pids = kmalloc_array(USHIELD_MAX_CHILDREN, sizeof(*pids), GFP_KERNEL);
+    if (!pids)
+        return -ENOMEM;
 
     spin_lock_irqsave(&registry.lock, flags);
     box = box_locked(bid);
     if (!box) {
         spin_unlock_irqrestore(&registry.lock, flags);
+        kfree(pids);
         return -ESRCH;
     }
     rc = ushield_authorize(&box->authz, USHIELD_PERM_START);
     if (rc < 0) {
         spin_unlock_irqrestore(&registry.lock, flags);
         deny_box(bid, "thaw");
+        kfree(pids);
         return rc;
     }
     for (uint32_t i = 0; i < box->processes_count && n < USHIELD_MAX_CHILDREN; i++) {
@@ -212,6 +224,7 @@ int ushield_box_thaw(uint32_t bid) {
 
     for (uint32_t i = 0; i < n; i++)
         ushield_resume_process(pids[i]);
+    kfree(pids);
 
     ushield_produce_event_box(USEB_(THAW), bid, "box %u thawed (%u processes)\n", bid, n);
     return 0;
@@ -245,9 +258,9 @@ int ushield_box_dump(const ushield_dump_request_t *req) {
         return rc;
     }
     len = scnprintf(msg, sizeof(msg),
-                    "box %u base %u default_action 0x%02x frozen %u procs %u members %u rules %u "
+                    "box %u default_action 0x%02x frozen %u procs %u members %u rules %u "
                     "deltas %u acls %u\n",
-                    box->id, box->base, box->default_action, box->info.active ? 0u : 1u,
+                    box->id, box->default_action, box->info.active ? 0u : 1u,
                     box->processes_count, box->member_count, box->rules_count,
                     box->delta_layer_count, box->authz.acl_count);
     spin_unlock_irqrestore(&registry.lock, flags);

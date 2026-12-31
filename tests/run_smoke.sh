@@ -16,7 +16,7 @@ if [ "$(id -u)" != "0" ]; then
 fi
 
 echo "==> building"
-make daemon smoke >/dev/null
+make launcher smoke >/dev/null
 make -C /lib/modules/"$(uname -r)"/build M="$ROOT/kernel" modules >/dev/null
 
 echo "==> loading ushield.ko"

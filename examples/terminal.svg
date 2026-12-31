@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="512" viewBox="0 0 1200 512" role="img" aria-label="uShield build, load, smoke test and unload session">
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="512" viewBox="0 0 1200 512" role="img" aria-label="µShield build, load, smoke test and unload session">
   <defs>
     <clipPath id="card"><rect x="24" y="24" width="1152" height="464" rx="16"/></clipPath>
     <radialGradient id="glow" cx="50%" cy="50%" r="50%">
@@ -30,11 +30,11 @@
 
   <g transform="translate(0,-14)">
   <text x="52" y="112" class="mono"><tspan class="pr">$</tspan><tspan class="cmd"> make</tspan></text>
-  <text x="52" y="140" class="mono out">  cc  daemon/ushieldd</text>
+  <text x="52" y="140" class="mono out">  cc  tools/ushield-run</text>
   <text x="52" y="166" class="mono out">  LD [M]  kernel/ushield.ko</text>
 
   <text x="52" y="208" class="mono"><tspan class="pr">$</tspan><tspan class="cmd"> sudo insmod kernel/ushield.ko</tspan></text>
-  <text x="52" y="236" class="mono hot">  [uShield] /dev/ushield ready (major 244, minor 0)</text>
+  <text x="52" y="236" class="mono hot">  [µShield] /dev/ushield ready (major 244, minor 0)</text>
 
   <text x="52" y="278" class="mono"><tspan class="pr">$</tspan><tspan class="cmd"> sudo tests/run_smoke.sh</tspan></text>
   <text x="52" y="306" class="mono out">  PING · GET_VERSION · mmap ring</text>
@@ -43,7 +43,7 @@
   <text x="52" y="384" class="mono"><tspan class="out">  result: </tspan><tspan class="hot">PASSED</tspan></text>
 
   <text x="52" y="426" class="mono"><tspan class="pr">$</tspan><tspan class="cmd"> sudo rmmod ushield</tspan></text>
-  <text x="52" y="454" class="mono out">  [uShield] unloaded cleanly</text>
+  <text x="52" y="454" class="mono out">  [µShield] unloaded cleanly</text>
   <text x="52" y="482" class="mono"><tspan class="pr">$</tspan><tspan class="cmd"> </tspan><tspan fill="#ff5a1f">▉</tspan></text>
   </g>
 </svg>

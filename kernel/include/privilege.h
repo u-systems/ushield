@@ -75,6 +75,7 @@ bool ushield_supervisor_alive(void);
  * (the caller logs the denial).
  */
 int ushield_authorize(const ushield_acl_set_t *set, uint32_t verb);
+int ushield_authorize_acl_only(const ushield_acl_set_t *set, uint32_t verb);
 
 /* Upsert / remove one grant. Callers must hold SHARE, ownership or supervisor. */
 int ushield_acl_set(ushield_acl_set_t *set, const ushield_acl_t *entry);

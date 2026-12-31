@@ -1,6 +1,13 @@
 # Executables & Binaries
-daemon/ushieldd
-daemon/ushield-run
+tools/ushield-run
+policy/ushield-policy
+policy/ushield-policy-ctl
+callback/ushield-callback-agent
+callback/ushield-callback-ctl
+personality/ushield-personality
+box/ushield-box
+translator/ushield-translator
+runtime/ushield-runtime
 dist/
 bin/
 
